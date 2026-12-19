@@ -1,0 +1,2838 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>Paris Dusk Flight · 巴黎黄昏飞行</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #120c28; overscroll-behavior: none; }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: none;
+  }
+  canvas { display: block; background: #2b2466; touch-action: none; cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="game" width="960" height="540"></canvas>
+<script>
+(() => {
+'use strict';
+
+/* ============================================================
+ * 1. 基础配置
+ * ============================================================ */
+const W = 960;                 // 逻辑画面宽
+const H = 540;                 // 逻辑画面高
+const BANK = H - 76;           // 塞纳河岸线：岸线以下是河面
+const TAU = Math.PI * 2;
+const FONT = '"Microsoft YaHei","PingFang SC","Hiragino Sans GB","Noto Sans SC","WenQuanYi Micro Hei",sans-serif';
+const SERIF = 'Georgia,"Times New Roman","Songti SC","SimSun",serif';
+
+const CFG = {
+  lives: 3,
+  macaronScore: 10,      // 金色马卡龙
+  starScore: 50,         // 星星：护盾
+  wineScore: 100,        // 红酒杯：稀有大分
+  closeScore: 5,         // 擦边而过
+  closeGap: 12,          // 飞机轮廓与障碍物的间隙小于这个值，算擦边
+  distPerPoint: 50,      // 每飞 50 像素得 1 分
+  speedStart: 3,         // 速度（像素/帧 @60fps）从 3 开始……
+  speedMax: 7,           // ……平滑升到 7
+  speedStep: 0.5,        // 每 30 秒 +0.5
+  speedStepSec: 30,
+  boostMul: 1.6,         // 加速倍率
+  baseGap: 400,          // 初始障碍间距（px），随时间缩小到 minGap
+  minGap: 270,
+  gapPerSec: 0.6,
+  safeHalf: 60,          // 每波障碍留出的安全带半宽
+  invulnTime: 1.5,       // 受伤后的无敌闪烁
+  shakeTime: 0.4,        // 震屏
+  flashTime: 0.4,        // 红边闪烁
+  slowTime: 0.3,         // 慢动作（真实秒）
+  slowScale: 0.3,
+  shieldTime: 3,         // 星星护盾
+  comboStep: 5,          // 倍率 = 1 + floor(连击 / 5)
+  maxMul: 8,
+  comboGold: 10,         // 连击 ≥ 10 时中央大字金色描边
+  dayLength: 96,         // 昼夜循环总时长（秒）
+  poolParticles: 600     // 粒子池上限
+};
+
+const PLANE = {
+  x: 150,                 // 飞机固定横坐标
+  minY: 40,               // 机身中心可活动的范围
+  maxY: BANK - 44,
+  outlineW: 64, outlineH: 30,   // 飞机实际轮廓
+  hitW: 45, hitH: 21,           // 碰撞盒 = 轮廓的 70%，擦边不算撞
+  vyMax: 360,             // 垂直速度上限（px/s）
+  accel: 3200,            // 按键加速度（px/s²）
+  damp: 5.5,              // 松手后的阻尼（1/s）
+  kick: 110,              // 按下瞬间的起步速度
+  tilt: 25 * Math.PI / 180
+};
+
+const BEST_KEY = 'parisDuskBest';
+const MUTE_KEY = 'parisDuskMuted';
+
+// 统一配色：黄昏紫橙
+const C = {
+  ink: '#1d1436', deep: '#2a1d4d', plum: '#3d2a62', mauve: '#5b3d7e', lilac: '#b79ad6',
+  rose: '#e0706c', coral: '#ff8f73', peach: '#ffc9a0', amber: '#ffae66', gold: '#ffd88a', cream: '#fff4e0', wine: '#8a2f4a'
+};
+
+/* ============================================================
+ * 2. 工具函数
+ * ============================================================ */
+const rand = (a, b) => a + Math.random() * (b - a);
+const randInt = (a, b) => Math.floor(rand(a, b + 1));
+const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+
+/** 矩形相交检测（AABB） */
+function rectsIntersect(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+const rgbCache = new Map();
+function hexRgb(hex) {
+  let c = rgbCache.get(hex);
+  if (!c) {
+    const n = parseInt(hex.slice(1), 16);
+    c = [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    rgbCache.set(hex, c);
+  }
+  return c;
+}
+function css(r, g, b) { return 'rgb(' + (r | 0) + ',' + (g | 0) + ',' + (b | 0) + ')'; }
+function mixCss(a, b, t) { return css(lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)); }
+function mixArr(a, b, t) {
+  const o = [];
+  for (let i = 0; i < a.length; i++) o[i] = lerp(a[i], b[i], t);
+  return o;
+}
+function cssRgba(c, a) { return 'rgba(' + (c[0] | 0) + ',' + (c[1] | 0) + ',' + (c[2] | 0) + ',' + a.toFixed(3) + ')'; }
+
+function roundRectPath(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+
+function drawText(g, str, x, y, size, color, align, weight, family) {
+  g.font = (weight || 700) + ' ' + size + 'px ' + (family || FONT);
+  g.textAlign = align || 'left';
+  g.textBaseline = 'middle';
+  g.fillStyle = color;
+  g.fillText(str, x, y);
+}
+
+function panel(x, y, w, h) {
+  roundRectPath(ctx, x, y, w, h, 10);
+  ctx.fillStyle = 'rgba(24,14,48,0.5)';
+  ctx.fill();
+}
+
+function starPath(g, cx, cy, n, outerR, innerR) {
+  g.beginPath();
+  for (let i = 0; i < n * 2; i++) {
+    const a = -Math.PI / 2 + i * Math.PI / n;
+    const rad = i % 2 === 0 ? outerR : innerR;
+    const px = cx + Math.cos(a) * rad, py = cy + Math.sin(a) * rad;
+    if (i === 0) g.moveTo(px, py); else g.lineTo(px, py);
+  }
+  g.closePath();
+}
+
+/** 四角星芒，用于闪光特效 */
+function drawSpark(g, x, y, r, color) {
+  g.fillStyle = color;
+  g.beginPath();
+  g.moveTo(x, y - r);
+  g.quadraticCurveTo(x, y, x + r, y);
+  g.quadraticCurveTo(x, y, x, y + r);
+  g.quadraticCurveTo(x, y, x - r, y);
+  g.quadraticCurveTo(x, y, x, y - r);
+  g.fill();
+}
+
+function fmtTime(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  return (m < 10 ? '0' : '') + m + ':' + (s % 60 < 10 ? '0' : '') + (s % 60);
+}
+
+function ratingOf(score) {
+  return score >= 30000 ? 'S' : score >= 12000 ? 'A' : score >= 4000 ? 'B' : 'C';
+}
+
+/* ============================================================
+ * 3. 对象池：粒子 / 光环 / 飘字 都复用对象，避免频繁分配
+ * ============================================================ */
+class Pool {
+  constructor(factory, cap) {
+    this.factory = factory;
+    this.cap = cap;
+    this.active = [];   // 正在使用的对象
+    this.free = [];     // 回收待复用的对象
+  }
+  spawn() {
+    if (this.active.length >= this.cap) return null;   // 超过上限直接丢弃，保证性能
+    const o = this.free.pop() || this.factory();
+    o.dead = false;
+    this.active.push(o);
+    return o;
+  }
+  /** 把 dead 的对象收回空闲表（从后往前原地压缩，遍历安全） */
+  sweep() {
+    const a = this.active;
+    for (let i = a.length - 1; i >= 0; i--) {
+      if (a[i].dead) {
+        this.free.push(a[i]);
+        a[i] = a[a.length - 1];
+        a.pop();
+      }
+    }
+  }
+  clear() {
+    while (this.active.length) this.free.push(this.active.pop());
+  }
+}
+
+/* ============================================================
+ * 4. 画布与缩放（横竖屏自适应）
+ *    scene 是离屏画布：天空 + 远山 + 地标 + 楼群，既画进主画面，也用来做河面倒影
+ *    横屏：960×540 等比缩放居中
+ *    竖屏：画布撑满窗口，游戏区（960×540）居中，上方延伸天空、下方延伸河面，
+ *          HUD 与界面按比例放大，保证手机上字看得清、手指有地方拖
+ * ============================================================ */
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const scene = document.createElement('canvas');
+const sctx = scene.getContext('2d');
+// 天空渐变和雾层的缓存：它们的颜色变化很慢，隔几帧才重画一次，
+// 其余帧直接贴图（软件渲染时整屏渐变是最贵的一步，贴图只要它的几十分之一）
+const skyCache = document.createElement('canvas');
+const skyCtx = skyCache.getContext('2d');
+const fogCache = document.createElement('canvas');
+const fogCtx = fogCache.getContext('2d');
+let cacheAge = 99;                                   // 距离上次刷新缓存过了几帧
+const view = {
+  scale: 1,       // 设备像素 / 逻辑像素
+  css: 1,         // CSS 像素 / 逻辑像素
+  tall: false,    // 是否为"撑满窗口"的竖屏模式
+  oy: 0,          // 游戏区顶边在整幅画面里的逻辑纵坐标（竖屏时 > 0）
+  vh: H,          // 整幅画面的逻辑高度
+  uiK: 1          // HUD / 界面的放大倍数
+};
+
+// 动态分辨率：机器带不动当前分辨率时（连续掉帧），自动把画布内部分辨率降一档，显示尺寸不变
+const Perf = {
+  q: 1,            // 内部分辨率系数：1 → 0.8 → 0.64 → 0.5
+  acc: 0, n: 0,    // 采样：帧间隔累加 / 帧数
+  settle: 90,      // 刚启动或刚改过分辨率时，先跳过这么多帧
+  before: 0,       // 换档前的平均帧间隔，用来判断这次换档有没有用
+  beforeQ: 1, up: false,
+  lastDrop: -1e9,  // 上次降档的时刻
+  lock: false,     // 降档也没用（例如显示器本身就是 30Hz）→ 退回原分辨率，不再尝试
+  failedUp: false
+};
+function adaptQuality(raw) {
+  if (Perf.lock || raw > 0.25) return;                 // 切回标签页等长停顿不算
+  if (Perf.settle > 0) { Perf.settle--; return; }
+  Perf.acc += raw;
+  if (++Perf.n < 45) return;
+  const avg = Perf.acc / Perf.n;
+  Perf.acc = 0; Perf.n = 0;
+  if (Perf.before > 0) {                               // 刚换过档：看这次调整有没有用
+    const from = Perf.before;
+    Perf.before = 0;
+    const bad = Perf.up ? (avg > from * 1.12 || avg > 0.0205) : (avg > from * 0.9);
+    if (bad) {
+      Perf.q = Perf.beforeQ; Perf.settle = 12; resize();
+      if (Perf.up) Perf.failedUp = true; else Perf.lock = true;
+    } else if (Perf.up) {
+      Perf.failedUp = false;
+    } else {
+      Perf.lastDrop = clock;
+    }
+    return;
+  }
+  const slow = avg > 0.0205;                           // 明显掉帧（低于约 49 帧/秒）
+  if (slow && Perf.q > 0.5) {
+    Perf.before = avg; Perf.beforeQ = Perf.q; Perf.up = false;
+    Perf.q = Math.max(0.5, Perf.q * 0.8); Perf.settle = 12; resize();
+  } else if (Perf.q < 1 && !Perf.failedUp && clock - Perf.lastDrop > 60) {
+    Perf.before = avg; Perf.beforeQ = Perf.q; Perf.up = true;   // 稳定了一分钟，试着升回去
+    Perf.q = Math.min(1, Perf.q / 0.8); Perf.settle = 12; resize();
+  }
+}
+
+// 屏幕按钮：暂停 / 静音（鼠标和触摸都能点）
+const BTN = { pause: { x: 0, y: 0, r: 17 }, mute: { x: 0, y: 0, r: 17 } };
+
+function layoutButtons() {
+  // 触屏上要保证最小可点尺寸，所以按屏幕缩放比例换算成逻辑半径
+  const r = Math.max(17, 20 / view.css);
+  BTN.mute.r = r; BTN.pause.r = r;
+  BTN.mute.x = W - 16 - r; BTN.mute.y = 14 + 42 * view.uiK + 6 + r;
+  BTN.pause.x = BTN.mute.x - r * 2 - 10; BTN.pause.y = BTN.mute.y;
+}
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2) * Perf.q;
+  const iw = Math.max(1, window.innerWidth), ih = Math.max(1, window.innerHeight);
+  const s = Math.min(iw / W, ih / H);               // 游戏区完整可见
+  const cssW = Math.max(160, Math.floor(W * s));
+  const cssH = Math.max(90, Math.floor(H * s));
+  // 窗口比游戏区高出 880 逻辑像素以上（手机竖屏）→ 撑满窗口；否则按 16:9 等比缩放
+  const tall = W * ih / iw - H >= 880 && iw <= cssW + 2;
+  const cw = tall ? iw : cssW, ch = tall ? ih : cssH;
+  canvas.style.width = cw + 'px';
+  canvas.style.height = ch + 'px';
+  canvas.width = Math.round(cw * dpr);
+  canvas.height = Math.round(ch * dpr);
+  view.scale = canvas.width / W;
+  view.vh = canvas.height / view.scale;
+  view.oy = (view.vh - H) / 2;
+  view.tall = tall;
+  view.css = cssW / W;
+  view.uiK = tall ? clamp(0.62 / view.css, 1, 1.5) : 1;
+  scene.width = canvas.width;                        // 离屏画布只存游戏区
+  scene.height = Math.round(H * view.scale);
+  skyCache.width = scene.width;                      // 天空缓存：竖屏时连同上方留白一起存
+  skyCache.height = Math.ceil((view.oy + BANK + 1) * view.scale);
+  fogCache.width = scene.width;
+  fogCache.height = Math.ceil((BANK - 230) * view.scale);
+  cacheAge = 99;
+  layoutButtons();
+  updateEnv(0);                                       // 渐变范围跟着画布尺寸走
+}
+window.addEventListener('resize', () => { resize(); Perf.settle = Math.max(Perf.settle, 30); });
+window.addEventListener('orientationchange', () => { resize(); Perf.settle = Math.max(Perf.settle, 30); });
+
+// 预渲染的光晕贴图（路灯光晕等），避免每帧创建渐变
+const glow = document.createElement('canvas');
+glow.width = glow.height = 64;
+(function () {
+  const g = glow.getContext('2d');
+  const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gr.addColorStop(0, 'rgba(255,226,170,1)');
+  gr.addColorStop(0.25, 'rgba(255,200,130,0.5)');
+  gr.addColorStop(1, 'rgba(255,190,120,0)');
+  g.fillStyle = gr;
+  g.fillRect(0, 0, 64, 64);
+})();
+function drawGlow(g, x, y, r, a) {
+  if (a <= 0.01) return;
+  g.globalAlpha = a;
+  g.drawImage(glow, x - r, y - r, r * 2, r * 2);
+  g.globalAlpha = 1;
+}
+
+/* ============================================================
+ * 5. 音频：WebAudio 实时合成，不使用任何外部音频文件
+ * ============================================================ */
+const Sfx = (() => {
+  let ac = null, master = null, engine = null, noiseBuf = null;
+  let muted = false;
+  try { muted = localStorage.getItem(MUTE_KEY) === '1'; } catch (e) { /* 忽略 */ }
+
+  /** 必须在用户手势（按键 / 点击）里调用，浏览器才允许出声 */
+  function unlock() {
+    if (ac) {
+      if (ac.state === 'suspended') { const p = ac.resume(); if (p && p.catch) p.catch(() => {}); }
+      return;
+    }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    try {
+      ac = new AC();
+      master = ac.createGain();
+      master.gain.value = muted ? 0 : 0.5;
+      master.connect(ac.destination);
+      noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);   // 一秒白噪声
+      const d = noiseBuf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+      // 引擎：锯齿波 + 低通，音高随速度变化
+      const osc = ac.createOscillator(), lp = ac.createBiquadFilter(), g = ac.createGain();
+      osc.type = 'sawtooth'; osc.frequency.value = 80;
+      lp.type = 'lowpass'; lp.frequency.value = 400;
+      g.gain.value = 0;
+      osc.connect(lp); lp.connect(g); g.connect(master); osc.start();
+      engine = { osc, lp, g };
+    } catch (e) { ac = null; }
+  }
+
+  function tone(type, f0, f1, dur, vol, delay) {
+    if (!ac || muted) return;
+    const t = ac.currentTime + (delay || 0);
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(f0, t);
+    if (f1 !== f0) o.frequency.exponentialRampToValueAtTime(Math.max(1, f1), t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(master);
+    o.start(t); o.stop(t + dur + 0.03);
+  }
+
+  function noise(dur, vol, freq, delay) {
+    if (!ac || muted) return;
+    const t = ac.currentTime + (delay || 0);
+    const s = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+    s.buffer = noiseBuf; s.loop = true;
+    f.type = 'lowpass';
+    f.frequency.setValueAtTime(freq, t);
+    f.frequency.exponentialRampToValueAtTime(Math.max(60, freq * 0.2), t + dur);
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    s.connect(f); f.connect(g); g.connect(master);
+    s.start(t); s.stop(t + dur + 0.03);
+  }
+
+  return {
+    unlock,
+    isMuted: () => muted,
+    setMuted(m) {
+      muted = m;
+      try { localStorage.setItem(MUTE_KEY, m ? '1' : '0'); } catch (e) { /* 忽略 */ }
+      if (master) master.gain.value = m ? 0 : 0.5;
+    },
+    /** k：速度比例 0~1；on：是否在飞行中 */
+    engine(k, on) {
+      if (!ac || !engine) return;
+      const t = ac.currentTime;
+      engine.osc.frequency.setTargetAtTime(64 + 90 * k, t, 0.12);
+      engine.lp.frequency.setTargetAtTime(260 + 900 * k, t, 0.12);
+      engine.g.gain.setTargetAtTime(on ? 0.04 + 0.05 * k : 0, t, 0.1);
+    },
+    coin(combo) {
+      const f = 880 * Math.pow(2, Math.min(combo, 12) / 12);   // 连击越高音调越高
+      tone('square', f, f * 1.5, 0.09, 0.1);
+    },
+    star() { [0, 4, 7, 12].forEach((s, i) => tone('triangle', 660 * Math.pow(2, s / 12), 660 * Math.pow(2, s / 12), 0.14, 0.14, i * 0.055)); },
+    wine() { tone('sine', 784, 784, 0.16, 0.14); tone('sine', 1175, 1175, 0.3, 0.14, 0.1); tone('triangle', 1568, 1568, 0.34, 0.08, 0.2); },
+    hit() { noise(0.35, 0.5, 1800); tone('sine', 180, 40, 0.35, 0.5); },
+    combo(m) { tone('triangle', 700 + m * 90, 1000 + m * 120, 0.16, 0.12); },
+    shield() { tone('sine', 420, 1250, 0.4, 0.12); },
+    close() { noise(0.16, 0.16, 3200); tone('sine', 520, 900, 0.1, 0.07); },
+    click() { tone('square', 520, 520, 0.05, 0.07); }
+  };
+})();
+
+/* ============================================================
+ * 6. 输入：键盘 + 鼠标悬停 + 触摸拖动（双击加速）
+ * ============================================================ */
+const Input = {
+  up: false, down: false,
+  boost: false,            // 空格
+  boostT: 0,               // 触摸双击触发的加速剩余时间
+  pointerY: H / 2, pointerActive: false,
+  dragId: null, dragStartY: 0, dragStartPlane: 0,
+  lastTapT: -1e9, lastTapX: 0,
+  touch: !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches)
+};
+
+function toLogical(e) {
+  const r = canvas.getBoundingClientRect();
+  const k = W / r.width;
+  return { x: (e.clientX - r.left) * k, y: (e.clientY - r.top) * k - view.oy };
+}
+function inBtn(p, b) {
+  const dx = p.x - b.x, dy = p.y - b.y, rr = b.r + 4;
+  return dx * dx + dy * dy <= rr * rr;
+}
+
+window.addEventListener('pointerdown', e => {
+  if (e.cancelable) e.preventDefault();
+  Sfx.unlock();
+  const p = toLogical(e);
+  const isTouch = e.pointerType !== 'mouse';
+  if (isTouch) Input.touch = true;
+  const inside = p.x >= 0 && p.x <= W && p.y >= 0 && p.y <= H;
+  if (inside && inBtn(p, BTN.pause)) { togglePause(); return; }
+  if (inside && inBtn(p, BTN.mute)) { toggleMute(); return; }
+  if (state.mode === 'menu') { startGame(); }
+  else if (state.mode === 'paused') { togglePause(); return; }
+  else if (state.mode === 'gameover') { if (state.overT > 0.8) startGame(); return; }
+
+  if (isTouch) {
+    // 双击加速
+    if (e.timeStamp - Input.lastTapT < 320 && Math.abs(p.x - Input.lastTapX) < 70) {
+      Input.boostT = 1.3;
+      Input.lastTapT = -1e9;
+    } else {
+      Input.lastTapT = e.timeStamp;
+      Input.lastTapX = p.x;
+    }
+    // 相对拖动：手指移动多少，飞机目标就移动多少，手指不会挡住飞机
+    if (Input.dragId === null) {
+      Input.dragId = e.pointerId;
+      Input.dragStartY = p.y;
+      Input.dragStartPlane = plane.y;
+      Input.pointerY = plane.y;
+      Input.pointerActive = true;
+    }
+  } else {
+    Input.pointerY = clamp(p.y, PLANE.minY, PLANE.maxY);
+    Input.pointerActive = true;
+  }
+});
+
+window.addEventListener('pointermove', e => {
+  if (state.mode !== 'playing') return;
+  const p = toLogical(e);
+  if (e.pointerType === 'mouse') {
+    Input.pointerY = clamp(p.y, PLANE.minY, PLANE.maxY);
+    Input.pointerActive = true;
+  } else if (e.pointerId === Input.dragId) {
+    Input.pointerY = clamp(Input.dragStartPlane + (p.y - Input.dragStartY) * 1.2, PLANE.minY, PLANE.maxY);
+  }
+});
+
+function releasePointer(e) {
+  if (e.pointerId === Input.dragId) { Input.dragId = null; Input.pointerActive = false; }   // 手指离开后飞机保持高度
+}
+window.addEventListener('pointerup', releasePointer);
+window.addEventListener('pointercancel', releasePointer);
+window.addEventListener('contextmenu', e => e.preventDefault());
+
+const GAME_KEYS = ['ArrowUp', 'ArrowDown', 'KeyW', 'KeyS', 'Space', 'Enter', 'KeyP', 'KeyR', 'KeyM'];
+
+window.addEventListener('keydown', e => {
+  if (GAME_KEYS.indexOf(e.code) === -1) return;
+  e.preventDefault();
+  Sfx.unlock();
+  if (e.repeat) return;
+  switch (e.code) {
+    case 'ArrowUp': case 'KeyW':
+      Input.up = true; Input.pointerActive = false; break;
+    case 'ArrowDown': case 'KeyS':
+      Input.down = true; Input.pointerActive = false; break;
+    case 'Space':
+      Input.boost = true;
+      if (state.mode === 'menu') startGame();
+      break;
+    case 'Enter':
+      if (state.mode === 'menu') startGame();
+      break;
+    case 'KeyP':
+      togglePause();
+      break;
+    case 'KeyR':
+      if (state.mode === 'gameover' || state.mode === 'paused') startGame();
+      break;
+    case 'KeyM':
+      toggleMute();
+      break;
+  }
+});
+
+window.addEventListener('keyup', e => {
+  switch (e.code) {
+    case 'ArrowUp': case 'KeyW': Input.up = false; break;
+    case 'ArrowDown': case 'KeyS': Input.down = false; break;
+    case 'Space': Input.boost = false; break;
+  }
+});
+
+// 失去焦点时清空按键并自动暂停，避免切出去后飞机失控
+window.addEventListener('blur', () => {
+  Input.up = Input.down = Input.boost = false;
+  Input.dragId = null;
+  if (state.mode === 'playing') state.mode = 'paused';
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && state.mode === 'playing') state.mode = 'paused';
+});
+
+/* ============================================================
+ * 7. 昼夜循环：黄昏（橙粉）→ 夜晚（深蓝）→ 黎明（淡金、有雾）→ 白天（浅蓝）→ 黄昏
+ *    每个时段一套调色板，相邻时段线性过渡；光照系数会影响飞机和障碍物的明暗
+ * ============================================================ */
+const PHASES = {
+  dusk: {
+    sky: ['#2b2466', '#6a3f86', '#c85f8a', '#f08a6c', '#ffb26b', '#ffd89a'],
+    hill: ['#6a4788', '#c06f86'], landmark: '#1d1436', lattice: '#4a3570', bldg: '#2a1d4d', roof: '#1d1436',
+    cloud: [255, 196, 178, 0.5], cloudNear: [255, 214, 196, 0.55],
+    water: [58, 30, 84, 0.5], ripple: [255, 222, 186], fogC: [255, 200, 190],
+    light: [1.0, 0.9, 0.86], lights: 0.65, stars: 0.3, fog: 0.0, day: 0.15,
+    sun: [255, 212, 146], glow: [255, 170, 110], glowA: 0.75, sunR: 58
+  },
+  night: {
+    sky: ['#050a24', '#0b1438', '#121f52', '#1b2c6a', '#27407e', '#34508e'],
+    hill: ['#141a42', '#232c60'], landmark: '#070a22', lattice: '#1c2456', bldg: '#0d1030', roof: '#070a22',
+    cloud: [70, 84, 150, 0.3], cloudNear: [96, 110, 176, 0.34],
+    water: [8, 12, 40, 0.55], ripple: [170, 190, 255], fogC: [120, 130, 190],
+    light: [0.56, 0.62, 0.9], lights: 1.0, stars: 1.0, fog: 0.1, day: 0.0,
+    sun: [255, 240, 200], glow: [200, 210, 255], glowA: 0.0, sunR: 50
+  },
+  dawn: {
+    sky: ['#4a4f8c', '#8a7aa8', '#e0a8a0', '#ffd09a', '#ffe6b8', '#fff4d6'],
+    hill: ['#8a7aa8', '#e6b0a0'], landmark: '#33265a', lattice: '#6a5a96', bldg: '#4a3a6e', roof: '#33265a',
+    cloud: [255, 226, 200, 0.6], cloudNear: [255, 236, 214, 0.68],
+    water: [120, 100, 130, 0.38], ripple: [255, 240, 210], fogC: [255, 240, 220],
+    light: [1.0, 0.93, 0.9], lights: 0.35, stars: 0.1, fog: 0.62, day: 0.5,
+    sun: [255, 236, 200], glow: [255, 200, 150], glowA: 0.7, sunR: 52
+  },
+  day: {
+    sky: ['#4a9be0', '#74b8f0', '#a4d6f7', '#cdeafb', '#e9f6fe', '#f8fcff'],
+    hill: ['#8fb0d0', '#c4dcee'], landmark: '#3a2f66', lattice: '#6a5f9a', bldg: '#54477e', roof: '#3a2f66',
+    cloud: [255, 255, 255, 0.78], cloudNear: [255, 255, 255, 0.9],
+    water: [60, 110, 160, 0.36], ripple: [255, 255, 255], fogC: [255, 255, 255],
+    light: [1.0, 1.0, 1.0], lights: 0.0, stars: 0.0, fog: 0.04, day: 1.0,
+    sun: [255, 252, 232], glow: [255, 250, 225], glowA: 0.5, sunR: 40
+  }
+};
+for (const k in PHASES) {
+  const p = PHASES[k];
+  p.sky = p.sky.map(hexRgb);
+  p.hill = p.hill.map(hexRgb);
+  p.landmark = hexRgb(p.landmark); p.lattice = hexRgb(p.lattice);
+  p.bldg = hexRgb(p.bldg); p.roof = hexRgb(p.roof);
+}
+
+// 时间轴上的关键帧（u 为一个昼夜循环内的进度 0~1）
+const DAY_KEYS = [
+  { u: 0.00, p: 'dusk' }, { u: 0.20, p: 'dusk' },
+  { u: 0.32, p: 'night' }, { u: 0.52, p: 'night' },
+  { u: 0.64, p: 'dawn' },
+  { u: 0.76, p: 'day' }, { u: 0.90, p: 'day' },
+  { u: 1.00, p: 'dusk' }
+];
+const SKY_STOPS = [0, 0.34, 0.58, 0.76, 0.9, 1];
+const PHASE_NAMES = { dusk: '黄昏', night: '夜晚', dawn: '黎明', day: '白天' };
+
+// 每帧重建的渐变。往同一个渐变对象里反复 addColorStop，色标会越叠越多，
+// 同一位置出现多个颜色时相邻色带之间会硬切（之前天空出现横条就是这个原因），所以每帧新建
+let skyGrad, hillGrad, fogGrad, sunGlow, waterGrad;
+const moonGlow = sctx.createRadialGradient(0, 0, 20, 0, 0, 130);
+moonGlow.addColorStop(0, 'rgba(210,220,255,0.35)');
+moonGlow.addColorStop(1, 'rgba(210,220,255,0)');
+const towerGlow = sctx.createRadialGradient(0, 0, 0, 0, 0, 1);   // 单位圆光晕，配合缩放画成椭圆，边缘淡出为 0
+towerGlow.addColorStop(0, 'rgba(255,214,140,0.5)');
+towerGlow.addColorStop(0.45, 'rgba(255,200,120,0.2)');
+towerGlow.addColorStop(1, 'rgba(255,190,110,0)');
+
+// 当前环境（每帧由关键帧插值得到）
+const Env = {
+  u: 0.03, phase: 'dusk',
+  sky: ['', '', '', '', '', ''],
+  skyRgb: [],                 // 天空各色标的 RGB 数组（竖屏延伸天空时要用）
+  hill: ['', ''], landmark: '', lattice: '', bldg: '', roof: '',
+  cloud: '', cloudNear: '', ripple: '',
+  light: [1, 1, 1],          // 光照系数：乘到飞机 / 障碍物的颜色上
+  lights: 0,                 // 城市灯火亮度（铁塔、路灯、亮窗）
+  stars: 0,                  // 星星亮度
+  fog: 0,                    // 雾气浓度
+  day: 0,                    // 白天程度（决定云朵多少）
+  sun: [255, 227, 163], glow: [255, 170, 110], glowA: 0.75, sunR: 58,
+  sunX: 650, sunY: 349, sunVisible: true,
+  moonX: 0, moonY: 0, moonAlpha: 0
+};
+
+/** 按光照系数调整一个颜色：k=1 完全跟随昼夜光照，k=0 保持原色 */
+function litK(hex, k) {
+  const c = hexRgb(hex), L = Env.light;
+  return css(c[0] * lerp(1, L[0], k), c[1] * lerp(1, L[1], k), c[2] * lerp(1, L[2], k));
+}
+function lit(hex) { return litK(hex, 1); }
+
+function updateEnv(dt) {
+  Env.u = (Env.u + dt / CFG.dayLength) % 1;
+  const u = Env.u;
+  let i = 0;
+  while (i < DAY_KEYS.length - 2 && u >= DAY_KEYS[i + 1].u) i++;
+  const k0 = DAY_KEYS[i], k1 = DAY_KEYS[i + 1];
+  const t = (u - k0.u) / (k1.u - k0.u);
+  const a = PHASES[k0.p], b = PHASES[k1.p];
+  Env.phase = t < 0.5 ? k0.p : k1.p;
+
+  const riverEnd = view.tall ? view.vh - view.oy : H;        // 竖屏时河面向下延伸
+  skyGrad = sctx.createLinearGradient(0, 0, 0, BANK);
+  hillGrad = sctx.createLinearGradient(0, 340, 0, BANK);
+  fogGrad = sctx.createLinearGradient(0, 250, 0, BANK + 20);
+  sunGlow = sctx.createRadialGradient(0, 0, 10, 0, 0, 270);
+  waterGrad = ctx.createLinearGradient(0, BANK, 0, riverEnd);
+
+  for (let s = 0; s < 6; s++) {
+    const c = mixArr(a.sky[s], b.sky[s], t);
+    Env.skyRgb[s] = c;
+    Env.sky[s] = css(c[0], c[1], c[2]);
+    skyGrad.addColorStop(SKY_STOPS[s], Env.sky[s]);
+  }
+  Env.hill[0] = mixCss(a.hill[0], b.hill[0], t); hillGrad.addColorStop(0, Env.hill[0]);
+  Env.hill[1] = mixCss(a.hill[1], b.hill[1], t); hillGrad.addColorStop(1, Env.hill[1]);
+  Env.landmark = mixCss(a.landmark, b.landmark, t);
+  Env.lattice = mixCss(a.lattice, b.lattice, t);
+  Env.bldg = mixCss(a.bldg, b.bldg, t);
+  Env.roof = mixCss(a.roof, b.roof, t);
+  const cf = mixArr(a.cloud, b.cloud, t), cn = mixArr(a.cloudNear, b.cloudNear, t);
+  Env.cloud = cssRgba(cf, cf[3]);
+  Env.cloudNear = cssRgba(cn, cn[3]);
+  Env.ripple = mixCss(a.ripple, b.ripple, t);
+  const wt = mixArr(a.water, b.water, t);
+  waterGrad.addColorStop(0, cssRgba(wt, wt[3] * 0.45));
+  waterGrad.addColorStop((H - BANK) / (riverEnd - BANK), cssRgba(wt, wt[3]));
+  if (view.tall) waterGrad.addColorStop(1, cssRgba(wt, Math.min(0.9, wt[3] + 0.32)));
+  const fc = mixArr(a.fogC, b.fogC, t);
+  fogGrad.addColorStop(0, cssRgba(fc, 0));
+  fogGrad.addColorStop(0.55, cssRgba(fc, 0.9));
+  fogGrad.addColorStop(1, cssRgba(fc, 0.65));
+
+  Env.light = mixArr(a.light, b.light, t);
+  Env.lights = lerp(a.lights, b.lights, t);
+  Env.stars = lerp(a.stars, b.stars, t);
+  Env.fog = lerp(a.fog, b.fog, t);
+  Env.day = lerp(a.day, b.day, t);
+  Env.sun = mixArr(a.sun, b.sun, t);
+  Env.glow = mixArr(a.glow, b.glow, t);
+  Env.glowA = lerp(a.glowA, b.glowA, t);
+  Env.sunR = lerp(a.sunR, b.sunR, t);
+  sunGlow.addColorStop(0, cssRgba(Env.glow, Env.glowA));
+  sunGlow.addColorStop(0.4, cssRgba(Env.glow, Env.glowA * 0.37));
+  sunGlow.addColorStop(1, cssRgba(Env.glow, 0));
+
+  // 太阳：黄昏落下 → 夜里隐藏 → 黎明从左侧升起 → 白天划过天空
+  let s = 0;
+  if (u < 0.30) s = lerp(0.92, 1.12, u / 0.30);
+  else if (u >= 0.58) s = lerp(-0.08, 0.92, (u - 0.58) / 0.42);
+  Env.sunVisible = u < 0.30 || u >= 0.58;
+  if (Env.sunVisible) {
+    Env.sunX = lerp(W * 0.05, W * 0.74, s);
+    Env.sunY = H * 0.80 - Math.sin(s * Math.PI) * H * 0.62;
+  }
+  // 月亮：只在夜里沿弧线升起再落下
+  const m0 = 0.24, m1 = 0.60;
+  if (u > m0 && u < m1) {
+    const m = (u - m0) / (m1 - m0);
+    Env.moonX = lerp(W * 0.15, W * 0.85, m);
+    Env.moonY = H * 0.72 - Math.sin(m * Math.PI) * H * 0.56;
+    Env.moonAlpha = Math.min(1, m / 0.1, (1 - m) / 0.1);
+  } else {
+    Env.moonAlpha = 0;
+  }
+}
+updateEnv(0);
+
+/* ============================================================
+ * 8. 背景：远山 / 地标 / 楼群 / 塞纳河 四层视差
+ * ============================================================ */
+const bg = {
+  scroll: 0,            // 累计飞行距离，各层按不同系数取用
+  towerPhase: Math.PI,  // 铁塔"靠近 ↔ 远离"的循环相位
+  stars: [], hills: null, cloudsFar: null, cloudsNear: null,
+  landmarks: null, bldgs: null, lamps: [], ripples: [], boats: [], bridgeTile: 1250
+};
+
+/** 生成一条可无缝循环的山脊线：多个 |sin| 波叠加，周期都能整除 tileW */
+function makeRidge(tileW, baseY, amp) {
+  const p = [rand(0, TAU), rand(0, TAU), rand(0, TAU)];
+  return x => {
+    const t = (x / tileW) * Math.PI;
+    const h = 0.55 * (1 - Math.abs(Math.sin(t + p[0])))
+            + 0.30 * (1 - Math.abs(Math.sin(3 * t + p[1])))
+            + 0.15 * (1 - Math.abs(Math.sin(8 * t + p[2])));
+    return baseY - amp * h;
+  };
+}
+
+function makeClouds(tileW, count, y0, y1, s0, s1) {
+  const list = [];
+  for (let i = 0; i < count; i++) {
+    const puffs = [];
+    const n = randInt(4, 6);
+    for (let k = 0; k < n; k++) {
+      puffs.push({ dx: -52 + (104 / (n - 1)) * k + rand(-6, 6), dy: rand(-3, 5), r: rand(15, 23) });
+    }
+    const top = randInt(1, 2);
+    for (let k = 0; k < top; k++) puffs.push({ dx: rand(-22, 22), dy: rand(-20, -12), r: rand(19, 27) });
+    list.push({ x: (i + rand(0.1, 0.9)) * (tileW / count), y: rand(y0, y1), s: rand(s0, s1), puffs });
+  }
+  return { tileW, list };
+}
+
+/** 奥斯曼式楼群：楼体 + 孟莎式屋顶 + 烟囱 + 偶尔的转角穹顶，恰好铺满 tileW */
+function makeBuildings(tileW) {
+  const list = [];
+  let x = 0;
+  while (x < tileW) {
+    const rest = tileW - x;
+    let w = rand(64, 132);
+    if (rest < 150 || w > rest) w = rest;
+    const h = rand(20, 44);
+    const b = { x, w, h, roofH: rand(7, 11), chim: [], dome: Math.random() < 0.16 && w > 84, wins: [], offX: 0 };
+    const nc = randInt(1, 3);
+    for (let i = 0; i < nc; i++) b.chim.push({ x: rand(8, w - 16), w: rand(4, 8), h: rand(5, 9) });
+    const cols = Math.max(1, Math.floor((w - 10) / 13)), rows = Math.max(1, Math.floor((h - 8) / 11));
+    b.offX = (w - cols * 13 + 6) / 2;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        if (Math.random() < 0.2) b.wins.push(c, r);
+      }
+    }
+    list.push(b);
+    x += w + rand(0, 8);
+  }
+  return { tileW, list };
+}
+
+function initBackground() {
+  bg.stars = [];
+  bg.fogPuffs = [];
+  bg.starsTop = [];          // 竖屏：游戏区上方留白里的星星（ny 为 0~1 的相对高度）
+  bg.ripplesFar = [];        // 竖屏：下方延伸河面里的波光
+  for (let i = 0; i < 90; i++) {
+    bg.stars.push({ x: rand(0, W), y: rand(0, 280), r: rand(0.9, 2.2), s: rand(0.8, 2.4), p: rand(0, TAU) });
+  }
+  for (let i = 0; i < 70; i++) {
+    bg.starsTop.push({ x: rand(0, W), ny: rand(0.02, 1), r: rand(0.9, 2.2), s: rand(0.8, 2.4), p: rand(0, TAU) });
+  }
+  for (let i = 0; i < 7; i++) {
+    bg.fogPuffs.push({ x: rand(0, W + 400), y: rand(330, 440), rx: rand(170, 300), ry: rand(26, 44), k: rand(0.08, 0.2) });
+  }
+  bg.hills = makeRidge(1700, BANK - 20, 96);
+  bg.cloudsFar = makeClouds(1500, 7, 46, 230, 0.45, 0.8);
+  bg.cloudsNear = makeClouds(1900, 6, 60, 250, 0.9, 1.4);
+  bg.cloudsTop = makeClouds(1600, 5, 0.1, 0.85, 0.5, 0.9);   // 竖屏上方留白里的远云（y 为相对高度）
+  // 其他地标依次出现：凯旋门 → 圣心大教堂 → 卢浮宫金字塔 → 巴黎圣母院
+  bg.landmarks = {
+    tileW: 3400,
+    list: [
+      { x: 300, kind: 'arc' },
+      { x: 1150, kind: 'sacre' },
+      { x: 2000, kind: 'louvre' },
+      { x: 2800, kind: 'notre' }
+    ]
+  };
+  bg.bldgs = makeBuildings(1500);
+  for (let x = 40; x < 1500; x += 125) bg.lamps.push({ x });
+  for (let i = 0; i < 70; i++) {
+    bg.ripples.push({ x: rand(0, W), y: rand(4, H - BANK - 6), w: rand(10, 46), a: rand(0.1, 0.32), s: rand(1.2, 3.4), p: rand(0, TAU) });
+  }
+  for (let i = 0; i < 90; i++) {
+    bg.ripplesFar.push({ x: rand(0, W), ny: rand(0.03, 1), w: rand(14, 60), a: rand(0.1, 0.3), s: rand(1.2, 3.4), p: rand(0, TAU) });
+  }
+  bg.boats = [
+    { x: 240, y: 44, dir: -1, v: 9 },
+    { x: 860, y: 60, dir: 1, v: 7 },
+    { x: 1380, y: 38, dir: -1, v: 11 }
+  ];
+}
+
+/* ---------- 埃菲尔铁塔：用路径精确绘制（四脚拱门、两层平台、塔尖天线） ---------- */
+
+/** 塔身外缘到中轴的距离。y：0 为塔底，-300 为塔尖 */
+function eiffelHalfWidth(y) {
+  if (y > -62) {                       // 四脚：外缘是一条内凹的二次曲线
+    const t = (68 - Math.sqrt(4624 + 24 * y)) / 12;
+    return (1 - t) * (1 - t) * 62 + 2 * t * (1 - t) * 46 + t * t * 37;
+  }
+  if (y > -74) return 44;              // 第一层平台
+  if (y > -128) return lerp(35, 18, (-y - 74) / 54);
+  if (y > -137) return 23;             // 第二层平台
+  if (y > -262) return lerp(14, 4, (-y - 137) / 125);
+  if (y > -271) return 7;              // 塔顶小屋
+  return 1;                            // 塔尖天线
+}
+
+function eiffelPath(g) {
+  g.beginPath();
+  // 外轮廓（从左脚外侧底边起，顺时针）
+  g.moveTo(-62, 0);
+  g.quadraticCurveTo(-46, -34, -37, -62);
+  g.lineTo(-44, -62); g.lineTo(-44, -74);          // 第一层平台
+  g.lineTo(-35, -74);
+  g.quadraticCurveTo(-22, -100, -18, -128);
+  g.lineTo(-23, -128); g.lineTo(-23, -137);        // 第二层平台
+  g.lineTo(-14, -137);
+  g.quadraticCurveTo(-6, -200, -4, -262);
+  g.lineTo(-7, -262); g.lineTo(-7, -271);          // 塔顶小屋
+  g.lineTo(-2, -274);
+  g.lineTo(-1, -300); g.lineTo(1, -300);           // 塔尖天线
+  g.lineTo(2, -274);
+  g.lineTo(7, -271); g.lineTo(7, -262); g.lineTo(4, -262);
+  g.quadraticCurveTo(6, -200, 14, -137);
+  g.lineTo(23, -137); g.lineTo(23, -128); g.lineTo(18, -128);
+  g.quadraticCurveTo(22, -100, 35, -74);
+  g.lineTo(44, -74); g.lineTo(44, -62); g.lineTo(37, -62);
+  g.quadraticCurveTo(46, -34, 62, 0);
+  g.closePath();
+  // 四脚之间的拱门（镂空）：两腿内侧 + 半圆拱
+  g.moveTo(-37, 0);
+  g.lineTo(-27, -28);
+  g.arc(0, -28, 27, Math.PI, 0);
+  g.lineTo(37, 0);
+  g.closePath();
+  // 一、二层平台之间的镂空
+  g.moveTo(-24, -74); g.lineTo(-11, -121); g.lineTo(11, -121); g.lineTo(24, -74);
+  g.closePath();
+}
+
+function eiffelLattice(g) {
+  g.beginPath();
+  for (let y = -140; y > -252; y -= 14) {          // 上段交叉桁架
+    const y2 = y - 14, w1 = eiffelHalfWidth(y), w2 = eiffelHalfWidth(y2);
+    g.moveTo(-w1, y); g.lineTo(w2, y2);
+    g.moveTo(w1, y); g.lineTo(-w2, y2);
+  }
+  for (let y = -78; y > -122; y -= 11) {           // 中段
+    const y2 = y - 11, w1 = eiffelHalfWidth(y), w2 = eiffelHalfWidth(y2);
+    g.moveTo(-w1, y); g.lineTo(w2, y2);
+    g.moveTo(w1, y); g.lineTo(-w2, y2);
+  }
+  for (let y = -10; y > -60; y -= 12) {            // 腿部横撑
+    const w = eiffelHalfWidth(y);
+    g.moveTo(-w, y); g.lineTo(-w * 0.6, y);
+    g.moveTo(w, y); g.lineTo(w * 0.6, y);
+  }
+  for (let i = 0; i <= 6; i++) {                   // 拱门上的放射装饰
+    const a = Math.PI + i * Math.PI / 6;
+    g.moveTo(Math.cos(a) * 27, -28 + Math.sin(a) * 27);
+    g.lineTo(Math.cos(a) * 21, -28 + Math.sin(a) * 21);
+  }
+  g.stroke();
+}
+
+// 铁塔上的金色灯点（局部坐标 + 各自的闪烁频率与相位）
+const eiffelPts = [];
+(function () {
+  const add = (x, y) => eiffelPts.push([x, y, rand(1.4, 4.2), rand(0, TAU)]);
+  for (let y = -6; y > -60; y -= 7) {              // 四脚：外缘与内缘
+    const xo = eiffelHalfWidth(y);
+    const xi = y > -28 ? 37 - (10 / 28) * -y : 27;
+    add(-xo * 0.94, y); add(xo * 0.94, y);
+    add(-xi * 0.92, y); add(xi * 0.92, y);
+  }
+  for (let y = -66; y > -262; y -= 7) {            // 平台以上：两侧轮廓 + 塔身内部
+    const hw = eiffelHalfWidth(y);
+    add(-hw * 0.9, y); add(hw * 0.9, y);
+    if (y < -78 && y > -250) {
+      add(rand(-0.7, 0.7) * hw, y);
+      if (Math.random() < 0.6) add(rand(-0.7, 0.7) * hw, y);
+    }
+  }
+  for (let x = -42; x <= 42; x += 6) add(x, -68);  // 第一层平台
+  for (let x = -21; x <= 21; x += 6) add(x, -132); // 第二层平台
+  for (let y = -264; y > -300; y -= 6) add(0, y);  // 塔尖
+})();
+const eiffelBuckets = [[], [], []];               // 灯点按亮度分组：亮 / 暗 / 闪灯
+
+/**
+ * 画铁塔。lit：夜间亮灯程度；sparkle：整点闪灯强度（0~1）
+ */
+function drawEiffel(g, x, baseY, s, color, lattice, litK, sparkle) {
+  g.save();
+  g.translate(x, baseY);
+  g.scale(s, s);
+  const halo = (litK - 0.45) / 0.55;               // 夜色渐浓时塔身泛出的金色光晕（黄昏只是亮灯，不泛光）
+  if (halo > 0.01) {
+    g.save();
+    g.translate(0, -150);
+    g.scale(120, 215);
+    g.globalAlpha = halo;
+    g.fillStyle = towerGlow;
+    g.beginPath(); g.arc(0, 0, 1, 0, TAU); g.fill();
+    g.restore();
+  }
+  g.fillStyle = color;
+  eiffelPath(g);
+  g.fill('evenodd');
+  if (litK > 0.02) {                               // 亮灯：塔身罩一层金色
+    g.fillStyle = 'rgba(255,196,110,' + (0.3 * litK).toFixed(3) + ')';
+    eiffelPath(g);
+    g.fill('evenodd');
+  }
+  g.strokeStyle = lattice;
+  g.lineWidth = 1;
+  eiffelLattice(g);
+  if (litK > 0.02) {                               // 金色光点随机明灭；整点时高频乱闪
+    // 按亮度分成三组、每组一次填充（逐点切换透明度在软件渲染下很慢）
+    const bright = eiffelBuckets[0], dim = eiffelBuckets[1], spark = eiffelBuckets[2];
+    bright.length = dim.length = spark.length = 0;
+    for (const p of eiffelPts) {
+      if (sparkle > 0 && Math.random() < 0.55 * sparkle) spark.push(p);
+      else if (Math.sin(clock * p[2] + p[3]) > 0.2) bright.push(p);
+      else dim.push(p);
+    }
+    g.fillStyle = '#ffe2a8';
+    g.globalAlpha = litK * 0.2;
+    g.beginPath();
+    for (let i = 0; i < dim.length; i++) g.rect(dim[i][0] - 1.1, dim[i][1] - 1.1, 2.2, 2.2);
+    g.fill();
+    g.globalAlpha = litK * 0.95;
+    g.beginPath();
+    for (let i = 0; i < bright.length; i++) g.rect(bright[i][0] - 1.1, bright[i][1] - 1.1, 2.2, 2.2);
+    g.fill();
+    if (spark.length) {
+      g.globalAlpha = 1;
+      g.beginPath();
+      for (let i = 0; i < spark.length; i++) g.rect(spark[i][0] - 1.8, spark[i][1] - 1.8, 3.6, 3.6);
+      g.fill();
+    }
+    g.globalAlpha = 1;
+  }
+  g.restore();
+}
+
+/* ---------- 其他地标：深紫色剪影 + 少量亮窗 ---------- */
+
+function drawArc(g, x, baseY, color, litK) {
+  g.save();
+  g.translate(x, baseY);
+  g.beginPath();
+  g.rect(-52, -74, 104, 74);                         // 主体
+  g.rect(-56, -80, 112, 6);                          // 檐口
+  g.rect(-48, -96, 96, 16);                          // 顶部阁楼
+  g.rect(-52, -100, 104, 4);
+  g.rect(-42, -106, 16, 6); g.rect(26, -106, 16, 6); // 顶部雕塑群
+  g.moveTo(-19, 0); g.lineTo(-19, -40);              // 中央大拱门（镂空）
+  g.arc(0, -40, 19, Math.PI, 0);
+  g.lineTo(19, 0);
+  g.closePath();
+  g.fillStyle = color;
+  g.fill('evenodd');
+  if (litK > 0.02) {
+    g.fillStyle = 'rgba(255,206,130,' + (0.5 * litK).toFixed(3) + ')';   // 拱门里的灯光
+    g.beginPath();
+    g.moveTo(-19, 0); g.lineTo(-19, -40); g.arc(0, -40, 19, Math.PI, 0); g.lineTo(19, 0);
+    g.closePath();
+    g.fill();
+    g.globalAlpha = litK;
+    g.fillStyle = '#ffd98a';
+    g.fillRect(-40, -90, 6, 5); g.fillRect(-28, -90, 6, 5); g.fillRect(22, -90, 6, 5); g.fillRect(34, -90, 6, 5);
+    g.globalAlpha = 1;
+    drawGlow(g, 0, -6, 20, litK * 0.9);              // 长明火
+  }
+  g.restore();
+}
+
+function drawSacreCoeur(g, x, baseY, color, litK) {
+  g.save();
+  g.translate(x, baseY);
+  g.beginPath();
+  g.rect(19, -128, 13, 128);                         // 后方钟楼
+  g.moveTo(19, -128); g.lineTo(25.5, -142); g.lineTo(32, -128); g.closePath();
+  g.rect(-56, -40, 112, 40);                         // 基座
+  g.rect(-30, -64, 60, 24);                          // 中央鼓座
+  g.ellipse(0, -84, 25, 32, 0, 0, TAU);              // 大穹顶
+  g.rect(-6, -128, 12, 14);                          // 穹顶灯笼
+  g.moveTo(-6, -128); g.lineTo(0, -140); g.lineTo(6, -128); g.closePath();
+  g.rect(-1, -152, 2, 14); g.rect(-4, -147, 8, 2);   // 十字架
+  for (const sx of [-44, 44]) {                      // 两侧小穹顶
+    g.rect(sx - 10, -58, 20, 58);
+    g.ellipse(sx, -58, 11, 16, 0, 0, TAU);
+    g.rect(sx - 3, -82, 6, 9);
+    g.moveTo(sx - 3, -82); g.lineTo(sx, -89); g.lineTo(sx + 3, -82); g.closePath();
+  }
+  for (const px of [-17, 0, 17]) {                   // 三座门洞（镂空）
+    g.moveTo(px - 4.5, 0); g.lineTo(px - 4.5, -14); g.arc(px, -14, 4.5, Math.PI, 0); g.lineTo(px + 4.5, 0); g.closePath();
+  }
+  g.fillStyle = color;
+  g.fill('evenodd');
+  if (litK > 0.02) {
+    g.globalAlpha = litK;
+    g.fillStyle = '#ffd98a';
+    for (let i = -4; i <= 4; i++) g.fillRect(i * 11 - 2, -33, 4, 8);   // 一排拱窗
+    g.fillRect(-3, -120, 6, 8);
+    g.fillRect(-46, -76, 4, 6); g.fillRect(42, -76, 4, 6);
+    g.globalAlpha = 1;
+  }
+  g.restore();
+}
+
+function drawLouvre(g, x, baseY, color, lattice, litK, s) {
+  g.save();
+  g.translate(x, baseY);
+  g.scale(s, s);
+  g.beginPath();
+  g.moveTo(-62, 0); g.lineTo(0, -56); g.lineTo(62, 0); g.closePath();       // 主金字塔
+  g.moveTo(50, 0); g.lineTo(76, -22); g.lineTo(102, 0); g.closePath();     // 小金字塔
+  g.fillStyle = color;
+  g.fill();
+  // 菱形玻璃网格：夜里整座金字塔透出金光
+  g.strokeStyle = litK > 0.02 ? 'rgba(255,214,140,' + (0.25 + 0.6 * litK).toFixed(3) + ')' : lattice;
+  g.lineWidth = 1;
+  g.beginPath();
+  for (let i = 1; i <= 5; i++) {
+    const t = i / 3;
+    g.moveTo(-62 + 62 * t, 0); g.lineTo(31 * t, -56 + 28 * t);
+    g.moveTo(62 - 62 * t, 0); g.lineTo(-31 * t, -56 + 28 * t);
+  }
+  g.moveTo(58, 0); g.lineTo(76, -15); g.lineTo(94, 0);
+  g.stroke();
+  g.restore();
+}
+
+function drawNotreDame(g, x, baseY, color, litK, s) {
+  g.save();
+  g.translate(x, baseY);
+  g.scale(s, s);
+  g.beginPath();
+  g.rect(-48, -84, 34, 84); g.rect(14, -84, 34, 84);                       // 双塔
+  g.rect(-50, -66, 38, 7); g.rect(12, -66, 38, 7);                         // 塔身腰线
+  g.rect(-14, -58, 28, 58);                                                // 中央部分
+  g.rect(-16, -62, 32, 6);                                                 // 廊台
+  g.rect(-52, -89, 6, 5); g.rect(-24, -89, 6, 5); g.rect(18, -89, 6, 5); g.rect(46, -89, 6, 5);   // 塔顶小尖
+  g.moveTo(2, -62); g.lineTo(7, -130); g.lineTo(12, -62); g.closePath();    // 屋脊尖塔
+  g.fillStyle = color;
+  g.fill();
+  if (litK > 0.02) {
+    g.globalAlpha = litK;
+    g.fillStyle = '#ffd98a';
+    g.beginPath(); g.arc(0, -40, 9, 0, TAU); g.fill();                      // 玫瑰窗
+    g.fillStyle = color;
+    g.beginPath();
+    g.moveTo(0, -49); g.lineTo(0, -31); g.moveTo(-9, -40); g.lineTo(9, -40);
+    g.moveTo(-6.4, -46.4); g.lineTo(6.4, -33.6); g.moveTo(6.4, -46.4); g.lineTo(-6.4, -33.6);
+    g.strokeStyle = color; g.lineWidth = 1.4; g.stroke();
+    g.fillStyle = '#ffd98a';
+    for (const tx of [-31, 31]) {                                           // 尖拱窗
+      g.fillRect(tx - 9, -44, 5, 22); g.fillRect(tx + 4, -44, 5, 22);
+    }
+    g.globalAlpha = 1;
+  }
+  g.restore();
+}
+
+function drawLandmarks(g) {
+  const L = bg.landmarks;
+  const off = (bg.scroll * 0.12) % L.tileW;
+  for (let ox = -off; ox < W + 200; ox += L.tileW) {
+    for (const m of L.list) {
+      const x = ox + m.x;
+      if (x < -230 || x > W + 230) continue;
+      if (m.kind === 'arc') drawArc(g, x, BANK - 3, Env.landmark, Env.lights);
+      else if (m.kind === 'sacre') drawSacreCoeur(g, x, BANK - 3, Env.landmark, Env.lights);
+      else if (m.kind === 'louvre') drawLouvre(g, x, BANK - 3, Env.landmark, Env.lattice, Env.lights, 2.0);
+      else drawNotreDame(g, x, BANK - 3, Env.landmark, Env.lights, 1.4);
+    }
+  }
+  // 铁塔：随飞行缓慢靠近又远离（k=1 最近，k=0 最远）
+  const k = (1 - Math.cos(bg.towerPhase)) / 2;
+  drawEiffel(g, lerp(W * 0.8, W * 0.36, k), BANK - 3, lerp(0.62, 1.12, k), Env.landmark, Env.lattice, Env.lights, state.sparkle);
+}
+
+function drawRidge(g, fn, offset, fill) {
+  g.fillStyle = fill;
+  g.beginPath();
+  g.moveTo(-16, H + 20);
+  for (let x = -16; x <= W + 16; x += 8) g.lineTo(x, fn(x + offset));
+  g.lineTo(W + 16, H + 20);
+  g.closePath();
+  g.fill();
+}
+
+function drawClouds(g, layer, factor, color, grow) {
+  const off = (bg.scroll * factor) % layer.tileW;
+  g.fillStyle = color;
+  for (let ox = -off; ox < W + 140; ox += layer.tileW) {
+    for (const c of layer.list) {
+      const cx = ox + c.x;
+      if (cx < -140 || cx > W + 140) continue;
+      const s = c.s * grow;
+      g.beginPath();
+      for (const p of c.puffs) {
+        g.moveTo(cx + (p.dx + p.r) * s, c.y + p.dy * s);
+        g.arc(cx + p.dx * s, c.y + p.dy * s, p.r * s, 0, TAU);
+      }
+      g.fill();
+    }
+  }
+}
+
+function drawBuildings(g) {
+  const L = bg.bldgs;
+  const off = (bg.scroll * 0.38) % L.tileW;
+  for (let ox = -off; ox < W + 20; ox += L.tileW) {
+    for (const b of L.list) {
+      const bx = ox + b.x;
+      if (bx + b.w < -20 || bx > W + 20) continue;
+      const top = BANK - b.h, rTop = top - b.roofH;
+      g.fillStyle = Env.bldg;
+      g.fillRect(bx, top, b.w, b.h + 2);
+      g.fillStyle = Env.roof;
+      g.beginPath();                                    // 孟莎式屋顶
+      g.moveTo(bx - 1, top); g.lineTo(bx + 5, rTop); g.lineTo(bx + b.w - 5, rTop); g.lineTo(bx + b.w + 1, top);
+      g.closePath();
+      g.fill();
+      for (const c of b.chim) g.fillRect(bx + c.x, rTop - c.h, c.w, c.h + 2);
+      if (b.dome) {                                     // 转角穹顶
+        g.beginPath(); g.ellipse(bx + b.w / 2, rTop, b.w * 0.2, 13, 0, Math.PI, TAU); g.fill();
+        g.fillRect(bx + b.w / 2 - 1, rTop - 20, 2, 8);
+      }
+      if (Env.lights > 0.02) {                          // 亮窗
+        g.globalAlpha = Env.lights;
+        g.fillStyle = '#ffd98a';
+        for (let i = 0; i < b.wins.length; i += 2) {
+          g.fillRect(bx + b.offX + b.wins[i] * 13, top + 5 + b.wins[i + 1] * 11, 5, 7);
+        }
+        g.globalAlpha = 1;
+      }
+    }
+  }
+  // 河岸石堤 + 路灯（夜里带光晕）
+  g.fillStyle = Env.roof;
+  g.fillRect(0, BANK - 4, W, 5);
+  for (let ox = -off; ox < W + 20; ox += L.tileW) {
+    for (const l of bg.lamps) {
+      const lx = ox + l.x;
+      if (lx < -30 || lx > W + 30) continue;
+      g.fillStyle = Env.roof;
+      g.fillRect(lx - 1, BANK - 15, 2, 12);
+      g.fillRect(lx - 3, BANK - 17, 6, 3);
+      drawGlow(g, lx, BANK - 16, 17, Env.lights * 0.9);
+      if (Env.lights > 0.3) { g.globalAlpha = Env.lights; g.fillStyle = '#ffe2a8'; g.fillRect(lx - 2, BANK - 17, 4, 2); g.globalAlpha = 1; }
+    }
+  }
+}
+
+/** 黎明雾层：贴近地平线的渐变 + 缓慢飘动的雾团 */
+function drawFog(g) {
+  if (Env.fog < 0.01) return;
+  g.drawImage(fogCache, 0, 250, W, BANK - 230);     // 贴近地平线的雾层渐变（缓存在 fogCache 里）
+  g.fillStyle = Env.sky[4];
+  g.globalAlpha = Env.fog * 0.28;
+  const span = W + 400;
+  for (const f of bg.fogPuffs) {
+    const x = ((f.x - bg.scroll * f.k) % span + span) % span - 200;
+    g.beginPath(); g.ellipse(x, f.y, f.rx, f.ry, 0, 0, TAU); g.fill();
+  }
+  g.globalAlpha = 1;
+}
+
+/** 竖屏：游戏区上方的留白用天空延伸填满（越往上越深，带星星和几朵远云） */
+function drawMargins() {
+  const top = view.oy;
+  if (top < 1) return;
+  ctx.setTransform(view.scale, 0, 0, view.scale, 0, view.oy * view.scale);
+  ctx.globalAlpha = 1;
+  // 延伸的天空：取 skyCache 里属于留白的那一段（和游戏区天空一起缓存在 skyCache 里）
+  ctx.drawImage(skyCache, 0, 0, skyCache.width, top * view.scale, 0, -top, W, top);
+  if (Env.stars > 0.01) {
+    ctx.fillStyle = '#fff6e0';
+    for (const s of bg.starsTop) {
+      ctx.globalAlpha = Env.stars * (0.4 + 0.4 * Math.sin(clock * s.s + s.p));
+      ctx.fillRect(s.x, -top * s.ny, s.r, s.r);
+    }
+    ctx.globalAlpha = 1;
+  }
+  const L = bg.cloudsTop;
+  const off = (bg.scroll * 0.04) % L.tileW;
+  ctx.fillStyle = Env.cloud;
+  for (let ox = -off; ox < W + 140; ox += L.tileW) {
+    for (const cl of L.list) {
+      const cx = ox + cl.x;
+      if (cx < -140 || cx > W + 140) continue;
+      const cy = -top * cl.y - 20;
+      ctx.beginPath();
+      for (const p of cl.puffs) {
+        ctx.moveTo(cx + (p.dx + p.r) * cl.s, cy + p.dy * cl.s);
+        ctx.arc(cx + p.dx * cl.s, cy + p.dy * cl.s, p.r * cl.s, 0, TAU);
+      }
+      ctx.fill();
+    }
+  }
+}
+
+/** 把天空、远山、地标、楼群画到离屏画布 scene 上 */
+function drawScene() {
+  const g = sctx;
+  const top = view.tall ? view.oy : 0;
+  // 天空渐变（竖屏时连同上方留白）和雾层：每 4 帧刷新一次缓存
+  if (cacheAge >= 4) {
+    cacheAge = 0;
+    skyCtx.setTransform(view.scale, 0, 0, view.scale, 0, top * view.scale);
+    if (top > 0) {
+      const c = Env.skyRgb[0];
+      const mg = skyCtx.createLinearGradient(0, -top, 0, 0);
+      mg.addColorStop(0, css(c[0] * 0.5, c[1] * 0.5, c[2] * 0.72));
+      mg.addColorStop(1, Env.sky[0]);
+      skyCtx.fillStyle = mg;
+      skyCtx.fillRect(0, -top, W, top + 1);
+    }
+    skyCtx.fillStyle = skyGrad;
+    skyCtx.fillRect(0, 0, W, BANK + 1);
+    if (Env.fog > 0.01) {
+      fogCtx.setTransform(view.scale, 0, 0, view.scale, 0, 0);
+      fogCtx.clearRect(0, 0, W, BANK - 230);
+      fogCtx.globalAlpha = Env.fog;
+      fogCtx.fillStyle = fogGrad;
+      fogCtx.fillRect(0, 250, W, BANK - 230);
+    }
+  }
+  cacheAge++;
+  g.setTransform(view.scale, 0, 0, view.scale, 0, 0);
+  g.globalAlpha = 1;
+  g.drawImage(skyCache, 0, -top, W, top + BANK + 1);
+  g.fillStyle = Env.sky[5];                           // 岸线以下（只作倒影的源图，不会被直接看到）
+  g.fillRect(0, BANK + 1, W, H - BANK - 1);
+
+  // 星星：夜间最亮，逐颗闪烁
+  if (Env.stars > 0.01) {
+    g.fillStyle = '#fff6e0';
+    for (const s of bg.stars) {
+      g.globalAlpha = Env.stars * (0.4 + 0.4 * Math.sin(clock * s.s + s.p));
+      g.fillRect(s.x, s.y, s.r, s.r);
+    }
+    g.globalAlpha = 1;
+  }
+  // 太阳与光晕
+  if (Env.sunVisible) {
+    g.save();
+    g.translate(Env.sunX, Env.sunY);
+    g.fillStyle = sunGlow;
+    g.beginPath(); g.arc(0, 0, 270, 0, TAU); g.fill();
+    g.fillStyle = css(Env.sun[0], Env.sun[1], Env.sun[2]);
+    g.beginPath(); g.arc(0, 0, Env.sunR, 0, TAU); g.fill();
+    g.restore();
+  }
+  // 月亮
+  if (Env.moonAlpha > 0.01) {
+    g.save();
+    g.globalAlpha = Env.moonAlpha;
+    g.translate(Env.moonX, Env.moonY);
+    g.fillStyle = moonGlow;
+    g.beginPath(); g.arc(0, 0, 130, 0, TAU); g.fill();
+    g.fillStyle = '#f3f0dc';
+    g.beginPath(); g.arc(0, 0, 30, 0, TAU); g.fill();
+    g.fillStyle = 'rgba(188,184,158,0.75)';
+    g.beginPath();
+    g.arc(-9, -6, 6, 0, TAU);
+    g.moveTo(12.5, 9); g.arc(8, 9, 4.5, 0, TAU);
+    g.moveTo(13, -10); g.arc(10, -10, 3, 0, TAU);
+    g.fill();
+    g.restore();
+  }
+
+  drawRidge(g, bg.hills, bg.scroll * 0.05, hillGrad);        // 第 1 层：远山
+  drawClouds(g, bg.cloudsFar, 0.07, Env.cloud, 1);
+  drawLandmarks(g);                                          // 第 2 层：地标
+  drawBuildings(g);                                          // 第 3 层：楼群
+  drawFog(g);
+}
+
+/* ---------- 塞纳河：倒影 + 波纹 + 游船 + 桥拱 ---------- */
+
+function drawBoat(x, y, dir) {
+  const hull = lit(C.deep), dark = lit(C.ink);
+  ctx.save();
+  ctx.translate(x, y + Math.sin(clock * 1.7 + x * 0.01) * 1.2);
+  if (dir > 0) ctx.scale(-1, 1);                     // 船头朝左；反向行驶时水平翻转
+  // 水中倒影
+  ctx.globalAlpha = 0.28;
+  ctx.fillStyle = hull;
+  ctx.fillRect(-38, 5, 76, 7);
+  ctx.globalAlpha = 1;
+  // 船身
+  ctx.fillStyle = hull;
+  ctx.beginPath();
+  ctx.moveTo(-44, -5); ctx.lineTo(42, -5); ctx.lineTo(34, 5); ctx.lineTo(-36, 5);
+  ctx.closePath();
+  ctx.fill();
+  // 玻璃顶舱
+  ctx.fillStyle = lit(C.lilac);
+  ctx.beginPath();
+  ctx.moveTo(-26, -5); ctx.lineTo(-20, -14); ctx.lineTo(26, -14); ctx.lineTo(32, -5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = Env.lights > 0.3 ? '#ffd98a' : lit(C.cream);
+  ctx.globalAlpha = Env.lights > 0.3 ? Env.lights : 0.75;
+  for (let i = 0; i < 6; i++) ctx.fillRect(-17 + i * 7.5, -12, 5, 5);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = dark;
+  ctx.fillRect(34, -12, 2, 7);
+  ctx.fillStyle = lit(C.coral);
+  ctx.fillRect(36, -12, 6, 4);
+  ctx.restore();
+  // 船尾的尾迹
+  ctx.strokeStyle = Env.ripple;
+  ctx.globalAlpha = 0.3;
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(x - dir * 46, y + 5); ctx.lineTo(x - dir * 78, y + 6);
+  ctx.moveTo(x - dir * 44, y + 8); ctx.lineTo(x - dir * 66, y + 10);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+}
+
+/** 塞纳河上的石拱桥：桥面 + 四个桥拱（镂空）+ 桥灯 */
+function drawBridge(x) {
+  const top = BANK - 9, waterY = BANK + 30;
+  ctx.beginPath();
+  ctx.rect(x, top, 320, waterY - top);
+  for (let i = 0; i < 4; i++) {
+    const cx = x + 40 + i * 80;
+    ctx.moveTo(cx - 30, waterY);
+    ctx.lineTo(cx - 30, BANK + 13);
+    ctx.ellipse(cx, BANK + 13, 30, 17, 0, Math.PI, 0);
+    ctx.lineTo(cx + 30, waterY);
+    ctx.closePath();
+  }
+  ctx.fillStyle = Env.bldg;
+  ctx.fill('evenodd');
+  ctx.fillStyle = Env.roof;
+  ctx.fillRect(x - 6, top - 3, 332, 3);              // 栏杆
+  for (let i = 0; i < 5; i++) {                      // 桥灯
+    const lx = x + i * 80;
+    ctx.fillStyle = Env.roof;
+    ctx.fillRect(lx - 1, top - 15, 2, 12);
+    drawGlow(ctx, lx, top - 16, 15, Env.lights * 0.85);
+    if (Env.lights > 0.3) { ctx.globalAlpha = Env.lights; ctx.fillStyle = '#ffe2a8'; ctx.fillRect(lx - 2, top - 17, 4, 2); ctx.globalAlpha = 1; }
+  }
+}
+
+function drawRiver() {
+  const k = view.scale;
+  const yEnd = view.tall ? view.vh - view.oy : H;      // 竖屏时河面一直延伸到画面底部
+  // 1) 河面底色
+  ctx.fillStyle = Env.sky[3];
+  ctx.fillRect(0, BANK, W, yEnd - BANK);
+  // 2) 倒影：把 scene 沿岸线翻转并纵向压缩，按 2px 一条切片，逐条横向错位 → 水波扭曲
+  ctx.globalAlpha = 0.74;
+  for (let y = BANK; y < yEnd;) {
+    const d = y - BANK;
+    const h = view.tall && d >= H - BANK ? 4 : 2;      // 竖屏延伸出来的河面用 4px 的粗切片，条数减半
+    const srcY = BANK - (d + h) * 3;
+    const dx = Math.sin(d * 0.42 + clock * 2.4) * (1.2 + d * 0.07) + Math.sin(d * 0.13 - clock * 1.1) * 2;
+    if (srcY < 2) {                                    // 倒影已经超出天空顶部：直接用天顶的颜色
+      ctx.fillStyle = Env.sky[0];
+      ctx.fillRect(0, y, W, h);
+    } else {
+      ctx.drawImage(scene, dx * k, srcY * k, scene.width, h * 3 * k, 0, y, W, h);
+    }
+    y += h;
+  }
+  ctx.globalAlpha = 1;
+  // 3) 水色罩层：越靠近画面底部越深
+  ctx.fillStyle = waterGrad;
+  ctx.fillRect(0, BANK, W, yEnd - BANK);
+  // 4) 波光
+  ctx.fillStyle = Env.ripple;
+  for (const r of bg.ripples) {
+    const x = ((r.x - bg.scroll * (0.6 + r.y * 0.012) - clock * 6) % W + W) % W;
+    ctx.globalAlpha = r.a * (0.45 + 0.55 * Math.sin(clock * r.s + r.p));
+    ctx.fillRect(x, BANK + r.y, r.w, 1.4);
+  }
+  if (view.tall) {                                     // 延伸河面里的波光：越远越宽、越淡
+    const far = yEnd - H;
+    for (const r of bg.ripplesFar) {
+      const x = ((r.x - bg.scroll * (1 + r.ny * 0.5) - clock * 6) % W + W) % W;
+      ctx.globalAlpha = r.a * (0.45 + 0.55 * Math.sin(clock * r.s + r.p)) * (1 - r.ny * 0.55);
+      ctx.fillRect(x, H + r.ny * far, r.w * (1 + r.ny), 1.4 + r.ny * 1.2);
+    }
+  }
+  ctx.globalAlpha = 1;
+  // 5) 游船缓行
+  const span = 1700;
+  for (const b of bg.boats) {
+    const x = ((b.x + b.dir * b.v * clock - bg.scroll) % span + span) % span - 90;
+    if (x < -90 || x > W + 90) continue;
+    drawBoat(x, BANK + b.y, b.dir);
+  }
+  // 6) 桥拱依次通过
+  const bx = ((620 - bg.scroll) % bg.bridgeTile + bg.bridgeTile) % bg.bridgeTile - 340;
+  if (bx < W + 10) drawBridge(bx);
+}
+
+/* ============================================================
+ * 9. 游戏状态
+ * ============================================================ */
+function loadBest() {
+  try { return parseInt(localStorage.getItem(BEST_KEY), 10) || 0; } catch (e) { return 0; }
+}
+function saveBest(v) {
+  try { localStorage.setItem(BEST_KEY, String(v)); } catch (e) { /* 本地文件模式下可能不可用，忽略 */ }
+}
+
+const state = {
+  mode: 'menu',          // menu | playing | paused | gameover
+  score: 0,              // 总分 = 距离分 + 收集分 + 擦边分
+  distScore: 0,          // 距离分（累计）
+  bonus: 0,              // 收集分与擦边分
+  time: 0,               // 本局存活时间（秒）
+  lives: CFG.lives,
+  speed: CFG.speedStart, // 当前速度（3 ~ 7）
+  speedPx: 0,            // 换算成像素/秒后的实际滚动速度（含加速）
+  boost: 0,              // 加速程度 0~1
+  invuln: 0,             // 受伤后的无敌剩余时间
+  shield: 0,             // 护盾剩余时间
+  shake: 0,              // 震屏剩余时间
+  flash: 0,              // 红边闪烁剩余时间
+  slow: 0,               // 慢动作剩余时间（真实秒）
+  spawnDist: 0,          // 距离下一波障碍还要飞多远
+  lastSafeY: 240,        // 上一波安全带中心
+  combo: 0,              // 当前连击
+  maxCombo: 0,           // 本局最高连击
+  mul: 1,                // 当前得分倍率
+  comboT: 0,             // 中央连击大字还要显示多久
+  comboPulse: 0,         // 中央大字的弹出动画
+  sparkle: 0,            // 铁塔整点闪灯强度
+  closeCalls: 0,         // 擦边次数
+  best: loadBest(),
+  newBest: false,
+  overT: 0               // 游戏结束后经过的时间
+};
+
+const plane = { x: PLANE.x, y: 240, vy: 0, angle: 0, bank: 0, prop: 0, trailAcc: 0 };
+
+let obstacles = [];   // 障碍物：热气球 / 鸽子 / 招牌气球 / 云朵
+let items = [];       // 收集物：马卡龙 / 星星 / 红酒杯
+let clock = 0;        // 界面动画时钟（暂停时也在走）
+let lastDir = 0;      // 上一帧的方向键状态（用来检测"刚按下"）
+
+/* ============================================================
+ * 10. 粒子与特效（全部走对象池）
+ * ============================================================ */
+const particles = new Pool(() => ({
+  dead: false, kind: 'dot', layer: 1, x: 0, y: 0, vx: 0, vy: 0,
+  life: 0, max: 1, size: 1, grow: 0, color: '#fff', alpha: 1, world: true, g: 0, rot: 0, vr: 0
+}), CFG.poolParticles);
+const rings = new Pool(() => ({ dead: false, x: 0, y: 0, r: 0, life: 0, max: 1, color: '#fff', grow: 26, world: true }), 48);
+const texts = new Pool(() => ({ dead: false, x: 0, y: 0, text: '', color: '#fff', size: 20, life: 0, max: 1, world: true }), 48);
+
+const MACARON_COLORS = [C.gold, C.cream, C.amber];
+const STAR_COLORS = [C.gold, C.cream, C.peach];
+const WINE_COLORS = [C.wine, C.gold, C.cream];
+const HIT_COLORS = [C.coral, C.gold, C.cream];
+const POP_COLORS = [C.cream, C.peach];
+
+/** 发射一个粒子。o 可选：grow 变大速度 / alpha 透明度 / world 是否随世界后退 / g 重力 / vr 自转 / layer 0=机尾 1=前景 */
+function emit(kind, x, y, vx, vy, life, size, color, o) {
+  const p = particles.spawn();
+  if (!p) return;
+  p.kind = kind; p.layer = 1; p.x = x; p.y = y; p.vx = vx; p.vy = vy;
+  p.life = life; p.max = life; p.size = size; p.color = color;
+  p.grow = 0; p.alpha = 1; p.world = true; p.g = 0; p.rot = 0; p.vr = 0;
+  if (o) {
+    if (o.grow) p.grow = o.grow;
+    if (o.alpha !== undefined) p.alpha = o.alpha;
+    if (o.world !== undefined) p.world = o.world;
+    if (o.g) p.g = o.g;
+    if (o.vr) p.vr = o.vr;
+    if (o.layer !== undefined) p.layer = o.layer;
+  }
+}
+
+function burst(x, y, colors, n, speedMax, world) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, TAU), s = rand(40, speedMax), life = rand(0.35, 0.75);
+    emit('spark', x, y, Math.cos(a) * s, Math.sin(a) * s, life, rand(4, 9), pick(colors), { world });
+  }
+}
+
+function addRing(x, y, r, color, grow) {
+  const o = rings.spawn();
+  if (!o) return;
+  o.x = x; o.y = y; o.r = r; o.color = color; o.grow = grow; o.life = 0.35; o.max = 0.35; o.world = true;
+}
+
+function addText(x, y, str, color, size) {
+  const o = texts.spawn();
+  if (!o) return;
+  o.x = x; o.y = y; o.text = str; o.color = color; o.size = size; o.life = 0.8; o.max = 0.8; o.world = true;
+}
+
+function updateEffects(dt, worldSpeed, rdt) {
+  for (const p of particles.active) {
+    p.life -= dt;
+    if (p.life <= 0) { p.dead = true; continue; }
+    p.vy += p.g * dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    if (p.world) p.x -= worldSpeed * dt;
+    if (p.grow) p.size += p.grow * dt;
+    if (p.vr) p.rot += p.vr * dt;
+  }
+  particles.sweep();
+  for (const r of rings.active) {
+    r.life -= dt;
+    if (r.life <= 0) { r.dead = true; continue; }
+    if (r.world) r.x -= worldSpeed * dt;
+  }
+  rings.sweep();
+  for (const t of texts.active) {
+    t.life -= dt;
+    if (t.life <= 0) { t.dead = true; continue; }
+    if (t.world) t.x -= worldSpeed * dt;
+    t.y -= 42 * dt;
+  }
+  texts.sweep();
+  // 震屏 / 红边 / 连击大字按真实时间计时（慢动作期间也照常结束）
+  if (state.shake > 0) state.shake = Math.max(0, state.shake - rdt);
+  if (state.flash > 0) state.flash = Math.max(0, state.flash - rdt);
+  if (state.comboT > 0) state.comboT -= rdt;
+  if (state.comboPulse > 0) state.comboPulse = Math.max(0, state.comboPulse - rdt * 4);
+}
+
+function drawParticle(p) {
+  const k = p.life / p.max;
+  ctx.globalAlpha = k * p.alpha;
+  if (p.kind === 'spark') {
+    drawSpark(ctx, p.x, p.y, p.size * (0.4 + 0.6 * k), p.color);
+  } else if (p.kind === 'shard') {
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rot);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(-p.size, -p.size * 0.6, p.size * 2, p.size * 1.2);
+    ctx.restore();
+  } else if (p.kind === 'streak') {
+    ctx.strokeStyle = p.color;
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x + p.size, p.y); ctx.stroke();
+  } else {
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, TAU); ctx.fill();
+  }
+}
+
+function drawTrail() {
+  for (const p of particles.active) {
+    if (p.layer === 0) drawParticle(p);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawEffects() {
+  // 扩散光环
+  for (const r of rings.active) {
+    const k = r.life / r.max;
+    ctx.globalAlpha = k;
+    ctx.strokeStyle = r.color;
+    ctx.lineWidth = 0.5 + 2.5 * k;
+    ctx.beginPath(); ctx.arc(r.x, r.y, r.r + (1 - k) * r.grow, 0, TAU); ctx.stroke();
+  }
+  // 前景粒子
+  for (const p of particles.active) {
+    if (p.layer === 1) drawParticle(p);
+  }
+  // 飘字
+  for (const t of texts.active) {
+    ctx.globalAlpha = Math.min(1, (t.life / t.max) * 2);
+    drawText(ctx, t.text, t.x, t.y, t.size, t.color, 'center', 900);
+  }
+  ctx.globalAlpha = 1;
+}
+
+/* ============================================================
+ * 11. 飞机：加速度 + 阻尼操控、倾斜转向、螺旋桨残影、尾迹、护盾光圈
+ * ============================================================ */
+function drawPlane() {
+  if (state.mode === 'gameover') return;
+  const A = state.invuln > 0 && Math.floor(state.invuln * 10) % 2 === 0 ? 0.35 : 1;   // 无敌闪烁：半透明而不是消失
+
+  ctx.save();
+  ctx.globalAlpha = A;
+  ctx.translate(plane.x, plane.y);
+  ctx.rotate(plane.angle);
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = 1.6;
+  ctx.strokeStyle = lit(C.ink);
+  const boost = state.boost;
+  const up = plane.bank;                       // 爬升为正、俯冲为负：机翼随之"侧倾"
+  const nearTip = 15 - 5 * up, farTip = -15 - 6 * up;
+
+  // 加速尾焰
+  if (boost > 0.15) {
+    const len = 10 + 16 * boost + rand(0, 6);
+    ctx.fillStyle = C.amber;
+    ctx.beginPath(); ctx.moveTo(-33, -4); ctx.lineTo(-33 - len, 0); ctx.lineTo(-33, 4); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = C.cream;
+    ctx.beginPath(); ctx.moveTo(-33, -2); ctx.lineTo(-33 - len * 0.55, 0); ctx.lineTo(-33, 2); ctx.closePath(); ctx.fill();
+  }
+
+  // 远侧机翼
+  ctx.fillStyle = lit('#d9c7a8');
+  ctx.beginPath(); ctx.moveTo(4, -3); ctx.lineTo(-8, farTip); ctx.lineTo(3, farTip); ctx.lineTo(14, -3); ctx.closePath(); ctx.fill(); ctx.stroke();
+
+  // 垂直尾翼
+  ctx.fillStyle = lit(C.coral);
+  ctx.beginPath(); ctx.moveTo(-22, -4); ctx.lineTo(-35, -19); ctx.lineTo(-25, -19); ctx.lineTo(-11, -6); ctx.closePath(); ctx.fill(); ctx.stroke();
+
+  // 水平尾翼
+  ctx.beginPath(); ctx.ellipse(-29, -1, 8, 2.6, 0, 0, TAU); ctx.fill(); ctx.stroke();
+
+  // 机身
+  ctx.fillStyle = lit(C.cream);
+  ctx.beginPath();
+  ctx.moveTo(-34, 0);
+  ctx.bezierCurveTo(-18, -11, 14, -12, 27, -3);
+  ctx.quadraticCurveTo(31, 0, 27, 4);
+  ctx.bezierCurveTo(12, 11, -16, 9, -34, 0);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // 机腹涂装
+  ctx.fillStyle = lit(C.coral);
+  ctx.beginPath();
+  ctx.moveTo(-33, 0.5);
+  ctx.bezierCurveTo(-16, 6, 12, 8, 28, 3);
+  ctx.bezierCurveTo(12, 11, -16, 9, -34, 0);
+  ctx.closePath();
+  ctx.fill();
+
+  // 座舱罩
+  ctx.fillStyle = lit(C.lilac);
+  ctx.beginPath(); ctx.ellipse(9, -8, 8.5, 5.5, 0, Math.PI, TAU); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  ctx.beginPath(); ctx.ellipse(12, -10.5, 2.6, 1.4, -0.4, 0, TAU); ctx.fill();
+
+  // 近侧机翼
+  ctx.fillStyle = lit(C.amber);
+  ctx.beginPath(); ctx.moveTo(7, 2); ctx.lineTo(-6, nearTip); ctx.lineTo(6, nearTip); ctx.lineTo(18, 3); ctx.closePath(); ctx.fill(); ctx.stroke();
+
+  // 螺旋桨：半透明桨盘 + 几层残影 + 当前桨叶
+  ctx.fillStyle = 'rgba(255,255,255,0.2)';
+  ctx.beginPath(); ctx.ellipse(31, 0, 2.6, 15, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = lit(C.plum);
+  for (let i = 3; i >= 0; i--) {
+    ctx.globalAlpha = (i === 0 ? 1 : 0.4 - i * 0.09) * A;
+    ctx.beginPath();
+    ctx.ellipse(31, 0, 2.2, 3 + 12 * Math.abs(Math.sin(plane.prop - i * 0.45)), 0, 0, TAU);
+    ctx.fill();
+  }
+  ctx.globalAlpha = A;
+  ctx.fillStyle = lit(C.coral);
+  ctx.beginPath(); ctx.arc(29.5, 0, 3, 0, TAU); ctx.fill(); ctx.stroke();
+
+  // 夜间航行灯：机尾闪烁 + 机头暖光
+  if (Env.lights > 0.3) {
+    const a = (Env.lights - 0.3) / 0.7;
+    if (Math.floor(clock * 2.5) % 2 === 0) {
+      ctx.globalAlpha = a * A;
+      ctx.fillStyle = 'rgba(255,143,115,0.4)';
+      ctx.beginPath(); ctx.arc(-30, -18, 9, 0, TAU); ctx.fill();
+      ctx.fillStyle = C.coral;
+      ctx.beginPath(); ctx.arc(-30, -18, 2.4, 0, TAU); ctx.fill();
+    }
+    ctx.globalAlpha = a * 0.5 * A;
+    ctx.fillStyle = C.gold;
+    ctx.beginPath(); ctx.arc(26, 2, 5, 0, TAU); ctx.fill();
+  }
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+
+/** 护盾光圈：外圈显示剩余时间，三颗光点绕圈旋转 */
+function drawShield() {
+  if (state.shield <= 0 || state.mode === 'gameover') return;
+  const k = state.shield / CFG.shieldTime;
+  const r = 38 + Math.sin(clock * 9) * 2;
+  ctx.save();
+  ctx.translate(plane.x, plane.y);
+  ctx.strokeStyle = 'rgba(255,236,190,0.3)';
+  ctx.lineWidth = 7;
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,246,224,0.95)';
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(0, 0, r, -Math.PI / 2, -Math.PI / 2 + TAU * k); ctx.stroke();
+  ctx.fillStyle = C.gold;
+  for (let i = 0; i < 3; i++) {
+    const a = clock * 4 + i * TAU / 3;
+    ctx.beginPath(); ctx.arc(Math.cos(a) * r, Math.sin(a) * r, 2.6, 0, TAU); ctx.fill();
+  }
+  ctx.restore();
+}
+
+/** 尾迹粒子：速度越快越密、越大、越亮；加速时变橙色，并在画面上下边缘拉出速度线 */
+function emitTrail(dt) {
+  const k = clamp((state.speedPx - 180) / (420 * CFG.boostMul - 180), 0, 1);
+  const boosting = state.boost > 0.3;
+  plane.trailAcc += state.speedPx * dt;
+  const step = lerp(8, 5, k);
+  const ca = Math.cos(plane.angle), sa = Math.sin(plane.angle);
+  while (plane.trailAcc >= step) {
+    plane.trailAcc -= step;
+    const lx = -36, ly = 1;   // 机尾在机身坐标系中的位置
+    emit('dot',
+      plane.x + lx * ca - ly * sa + rand(-2, 2),
+      plane.y + lx * sa + ly * ca + rand(-2, 2),
+      rand(-25, 5), rand(-12, 12),
+      rand(0.4, 0.65) + k * 0.35, rand(2.2, 3.6) + k * 3,
+      boosting ? C.amber : C.cream,
+      { grow: 6 + k * 8, alpha: 0.45 + k * 0.3, layer: 0 });
+  }
+  if (boosting && Math.random() < dt * 70 * state.boost) {
+    const top = Math.random() < 0.5;
+    const y = top ? rand(4, 70) : rand(H - 70, H - 6);
+    emit('streak', W + 20, y, -state.speedPx * 1.9, 0, rand(0.3, 0.5), rand(90, 240), C.cream, { alpha: 0.6, world: false });
+  }
+}
+
+/* ============================================================
+ * 12. 障碍物：热气球 / 鸽子群 / 法棍店招牌气球 / 云朵
+ * ============================================================ */
+const BALLOON_COLORS = [C.coral, C.amber, C.rose, C.peach, C.lilac, C.gold];
+
+function addBalloon(x, y) {
+  obstacles.push({
+    type: 'balloon', x, y, baseY: y, w: 46, h: 64, minGap: Infinity, minHit: Infinity, passed: false,
+    phase: rand(0, TAU), c1: pick(BALLOON_COLORS), c2: pick(BALLOON_COLORS)
+  });
+}
+
+function addPigeons(x, by, n, amp) {
+  const flock = { awarded: false };          // 同一群鸽子只算一次擦边
+  const freq = rand(1.2, 2), phase = rand(0, TAU), vx = -rand(26, 60);   // 鸽群自己也在往左飞
+  for (let i = 0; i < n; i++) {
+    obstacles.push({
+      type: 'pigeon', flock,
+      x: x - i * 30,
+      y: by,
+      baseY: by + (i % 2 === 0 ? 1 : -1) * Math.ceil(i / 2) * 12,
+      w: 30, h: 14,
+      amp, freq, phase: phase + i * 0.5, flap: rand(0, TAU), vx, minGap: Infinity, minHit: Infinity, passed: false
+    });
+  }
+}
+
+function addSign(x, y) {
+  obstacles.push({ type: 'sign', x, y, baseY: y, w: 56, h: 78, minGap: Infinity, minHit: Infinity, passed: false, phase: rand(0, TAU) });
+}
+
+function addCloud(x, y) {
+  obstacles.push({ type: 'cloud', x, y, baseY: y, w: 132, h: 54, minGap: Infinity, minHit: Infinity, passed: false, phase: rand(0, TAU) });
+}
+
+/** 障碍物的碰撞矩形（与外观一致，复杂形状拆成多个矩形） */
+function obstacleRects(o) {
+  if (o.type === 'balloon') {
+    return [
+      { x: o.x + 3, y: o.y, w: 40, h: 46 },
+      { x: o.x + 16, y: o.y + 50, w: 14, h: 12 }
+    ];
+  }
+  if (o.type === 'sign') {
+    return [
+      { x: o.x + 3, y: o.y, w: 50, h: 52 },
+      { x: o.x + 6, y: o.y + 61, w: 44, h: 17 }
+    ];
+  }
+  if (o.type === 'cloud') {
+    return [{ x: o.x + 13, y: o.y + 6, w: 106, h: 43 }];
+  }
+  return [{ x: o.x - 12, y: o.y - 7, w: 24, h: 14 }];
+}
+
+function hitsPlane(o, pr) {
+  const rects = obstacleRects(o);
+  for (let i = 0; i < rects.length; i++) {
+    if (rectsIntersect(pr, rects[i])) return true;
+  }
+  return false;
+}
+
+function drawBalloon(o) {
+  const cx = o.x + 23, cy = o.y + 22, r = 22;
+  // 吊绳与吊篮
+  ctx.strokeStyle = lit(C.ink);
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(cx - 6, o.y + 46); ctx.lineTo(cx - 5, o.y + 52);
+  ctx.moveTo(cx + 6, o.y + 46); ctx.lineTo(cx + 5, o.y + 52);
+  ctx.stroke();
+  ctx.fillStyle = lit('#9a6a44');
+  ctx.fillRect(cx - 7, o.y + 52, 14, 12);
+  ctx.fillStyle = lit('#6e4a2e');
+  ctx.fillRect(cx - 7, o.y + 52, 14, 3);
+
+  // 球囊：底色 + 彩条（裁剪在圆内）
+  ctx.save();
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, TAU); ctx.clip();
+  ctx.fillStyle = lit(o.c1);
+  ctx.fillRect(cx - r, cy - r, r * 2, r * 2);
+  ctx.fillStyle = lit(o.c2);
+  ctx.beginPath(); ctx.ellipse(cx, cy, r * 0.68, r, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = lit(o.c1);
+  ctx.beginPath(); ctx.ellipse(cx, cy, r * 0.34, r, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.28)';
+  ctx.beginPath(); ctx.ellipse(cx - 8, cy - 9, 6, 9, 0.6, 0, TAU); ctx.fill();
+  // 夜间燃烧器火光
+  if (Env.lights > 0.3) {
+    ctx.fillStyle = 'rgba(255,206,130,' + (0.55 * (Env.lights - 0.3) / 0.7).toFixed(2) + ')';
+    ctx.beginPath(); ctx.arc(cx, cy + 17, 13, 0, TAU); ctx.fill();
+  }
+  ctx.restore();
+  ctx.strokeStyle = lit(C.ink);
+  ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, TAU); ctx.stroke();
+  ctx.fillStyle = lit(o.c1);
+  ctx.beginPath();
+  ctx.moveTo(cx - 8, cy + r - 2); ctx.lineTo(cx + 8, cy + r - 2);
+  ctx.lineTo(cx + 5, o.y + 49); ctx.lineTo(cx - 5, o.y + 49);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawPigeon(o) {
+  const f = Math.sin(clock * 12 + o.flap);        // 振翅
+  const body = lit('#8a7aa8'), wing = lit('#d9c8ee'), dark = lit(C.plum);
+  ctx.lineCap = 'round';
+  // 翅膀
+  ctx.strokeStyle = dark; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(o.x - 2, o.y - 1); ctx.quadraticCurveTo(o.x - 6, o.y - 6 - 9 * f, o.x - 14, o.y - 3 - 12 * f); ctx.stroke();
+  ctx.strokeStyle = wing; ctx.lineWidth = 2.6;
+  ctx.beginPath(); ctx.moveTo(o.x - 2, o.y - 1); ctx.quadraticCurveTo(o.x - 6, o.y - 6 - 9 * f, o.x - 14, o.y - 3 - 12 * f); ctx.stroke();
+  ctx.lineCap = 'butt';
+  // 身体、尾、头、喙（朝左飞）
+  ctx.fillStyle = body;
+  ctx.beginPath(); ctx.ellipse(o.x, o.y + 1, 8, 4.5, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = dark;
+  ctx.beginPath(); ctx.moveTo(o.x + 6, o.y); ctx.lineTo(o.x + 14, o.y - 2); ctx.lineTo(o.x + 14, o.y + 3); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = body;
+  ctx.beginPath(); ctx.arc(o.x - 8, o.y - 2, 3.4, 0, TAU); ctx.fill();
+  ctx.fillStyle = lit(C.amber);
+  ctx.beginPath(); ctx.moveTo(o.x - 11, o.y - 2.4); ctx.lineTo(o.x - 14.5, o.y - 1.2); ctx.lineTo(o.x - 11, o.y); ctx.closePath(); ctx.fill();
+}
+
+/** 法棍面包店的招牌气球：条纹气球上画一根法棍，下面吊着店招 */
+function drawSign(o) {
+  const cx = o.x + 28, cy = o.y + 26;
+  ctx.strokeStyle = lit(C.plum);
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(cx - 12, o.y + 50); ctx.lineTo(cx - 16, o.y + 62);
+  ctx.moveTo(cx + 12, o.y + 50); ctx.lineTo(cx + 16, o.y + 62);
+  ctx.stroke();
+  // 店招
+  roundRectPath(ctx, o.x + 6, o.y + 61, 44, 17, 3);
+  ctx.fillStyle = lit(C.plum);
+  ctx.fill();
+  ctx.strokeStyle = lit(C.gold);
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  drawText(ctx, 'BAGUETTE', cx, o.y + 70, 8, lit(C.gold), 'center', 800);
+  // 气球
+  ctx.save();
+  ctx.beginPath(); ctx.ellipse(cx, cy, 26, 26, 0, 0, TAU); ctx.clip();
+  ctx.fillStyle = lit(C.peach);
+  ctx.fillRect(cx - 26, cy - 26, 52, 52);
+  ctx.fillStyle = lit(C.coral);
+  ctx.beginPath(); ctx.ellipse(cx, cy, 11, 26, 0, 0, TAU); ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle = lit(C.ink);
+  ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.ellipse(cx, cy, 26, 26, 0, 0, TAU); ctx.stroke();
+  ctx.fillStyle = lit(C.coral);
+  ctx.beginPath(); ctx.moveTo(cx - 5, cy + 25); ctx.lineTo(cx + 5, cy + 25); ctx.lineTo(cx + 3, cy + 30); ctx.lineTo(cx - 3, cy + 30); ctx.closePath(); ctx.fill();
+  // 法棍
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(-0.6);
+  roundRectPath(ctx, -21, -5.5, 42, 11, 5.5);
+  ctx.fillStyle = lit('#e9a857');
+  ctx.fill();
+  ctx.strokeStyle = lit('#a8672e');
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  for (let i = -2; i <= 2; i++) { ctx.moveTo(i * 7 - 2, 3.5); ctx.lineTo(i * 7 + 2, -3.5); }
+  ctx.stroke();
+  ctx.restore();
+  ctx.fillStyle = 'rgba(255,255,255,0.3)';
+  ctx.beginPath(); ctx.ellipse(cx - 9, cy - 11, 5, 8, 0.6, 0, TAU); ctx.fill();
+}
+
+const CLOUD_PUFFS = [[0.2, 0.5, 15], [0.36, 0.3, 20], [0.52, 0.36, 23], [0.7, 0.3, 19], [0.84, 0.5, 14], [0.5, 0.62, 17], [0.3, 0.62, 15]];
+
+function drawCloudObstacle(o) {
+  const x = o.x, y = o.y, w = o.w, h = o.h;
+  // 底部紫影 + 一圈描边：让它和半透明的背景云一眼就能分开
+  ctx.fillStyle = lit(C.mauve);
+  ctx.globalAlpha = 0.6;
+  ctx.beginPath();
+  for (const c of CLOUD_PUFFS) {
+    ctx.moveTo(x + c[0] * w + c[2] + 2, y + c[1] * h + 6);
+    ctx.arc(x + c[0] * w, y + c[1] * h + 6, c[2] + 2, 0, TAU);
+  }
+  ctx.rect(x + 0.14 * w, y + 0.5 * h + 4, 0.74 * w, 0.4 * h);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = lit(C.cream);
+  ctx.beginPath();
+  for (const c of CLOUD_PUFFS) {
+    ctx.moveTo(x + c[0] * w + c[2], y + c[1] * h);
+    ctx.arc(x + c[0] * w, y + c[1] * h, c[2], 0, TAU);
+  }
+  ctx.fill();
+}
+
+/* ============================================================
+ * 13. 收集物：金色马卡龙 / 星星（护盾）/ 红酒杯（稀有大分）
+ * ============================================================ */
+function drawMacaron(it, plain) {
+  const c = Math.abs(Math.cos(it.phase * 5));     // 旋转：横向压缩模拟翻转
+  const K = plain ? 0 : 0.4;                       // 收集物只跟着昼夜变暗一点，夜里也要醒目
+  ctx.save();
+  ctx.translate(it.x, it.y);
+  ctx.scale(Math.max(0.2, c), 1);
+  ctx.fillStyle = litK('#f2b84b', K);
+  ctx.beginPath(); ctx.ellipse(0, 4, 13, 6.5, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = litK(C.cream, K);
+  ctx.beginPath(); ctx.ellipse(0, 0.5, 13.5, 3.2, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = litK(C.gold, K);
+  ctx.beginPath(); ctx.ellipse(0, -3.5, 13, 7, 0, 0, TAU); ctx.fill();
+  ctx.strokeStyle = litK('#c98a2e', K);
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+  ctx.fillStyle = litK('#e9a857', K);
+  for (let i = -2; i <= 2; i++) ctx.fillRect(i * 5 - 1.2, 0.2, 2.4, 1.6);   // 裙边
+  ctx.fillStyle = 'rgba(255,255,255,0.55)';
+  ctx.beginPath(); ctx.ellipse(-5, -6, 4, 1.8, -0.3, 0, TAU); ctx.fill();
+  ctx.restore();
+  if (c > 0.93) {                                 // 转到正面时闪一下
+    ctx.globalAlpha = (c - 0.93) / 0.07;
+    drawSpark(ctx, it.x + 6, it.y - 8, 8, '#ffffff');
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawStarItem(it) {
+  const pulse = 1 + 0.08 * Math.sin(it.phase * 6);
+  ctx.save();
+  ctx.translate(it.x, it.y);
+  ctx.rotate(Math.sin(it.phase * 2) * 0.3);
+  ctx.fillStyle = 'rgba(255,236,190,' + (0.24 + 0.08 * Math.sin(it.phase * 6)).toFixed(2) + ')';   // 光晕：提示这是护盾
+  ctx.beginPath(); ctx.arc(0, 0, it.r * 1.6 * pulse, 0, TAU); ctx.fill();
+  starPath(ctx, 0, 0, 5, it.r * pulse, it.r * 0.45 * pulse);
+  ctx.fillStyle = litK(C.gold, 0.4);
+  ctx.fill();
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = litK('#c98a2e', 0.4);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawWine(it) {
+  ctx.save();
+  ctx.translate(it.x, it.y);
+  ctx.rotate(Math.sin(it.phase * 2) * 0.15);
+  ctx.fillStyle = 'rgba(255,216,138,0.22)';
+  ctx.beginPath(); ctx.arc(0, 0, 23, 0, TAU); ctx.fill();
+  ctx.fillStyle = 'rgba(255,244,224,0.35)';       // 杯身
+  ctx.beginPath();
+  ctx.moveTo(-9, -15); ctx.lineTo(9, -15);
+  ctx.quadraticCurveTo(9, 0, 0, 3);
+  ctx.quadraticCurveTo(-9, 0, -9, -15);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = litK(C.wine, 0.4);                // 红酒
+  ctx.beginPath();
+  ctx.moveTo(-8, -6); ctx.lineTo(8, -6);
+  ctx.quadraticCurveTo(7.5, 0, 0, 2.5);
+  ctx.quadraticCurveTo(-7.5, 0, -8, -6);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = litK(C.cream, 0.4);
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, 3); ctx.lineTo(0, 14); ctx.moveTo(-7, 15); ctx.lineTo(7, 15); ctx.stroke();
+  ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.moveTo(-9, -15); ctx.lineTo(9, -15); ctx.stroke();
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  ctx.beginPath(); ctx.ellipse(-4.5, -10, 1.5, 3.5, 0.2, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+
+/* ============================================================
+ * 14. 游戏流程：开局 / 暂停 / 结束 / 难度 / 连击 / 生成
+ * ============================================================ */
+function resetGame() {
+  obstacles.length = 0;
+  items.length = 0;
+  particles.clear(); rings.clear(); texts.clear();
+  state.score = 0;
+  state.distScore = 0;
+  state.bonus = 0;
+  state.time = 0;
+  state.lives = CFG.lives;
+  state.speed = CFG.speedStart;
+  state.speedPx = CFG.speedStart * 60;
+  state.boost = 0;
+  state.invuln = 0;
+  state.shield = 0;
+  state.shake = 0;
+  state.flash = 0;
+  state.slow = 0;
+  state.spawnDist = 300;
+  state.lastSafeY = 240;
+  state.combo = 0;
+  state.maxCombo = 0;
+  state.mul = 1;
+  state.comboT = 0;
+  state.comboPulse = 0;
+  state.sparkle = 0;
+  state.closeCalls = 0;
+  state.newBest = false;
+  Input.boostT = 0;
+  plane.y = 240;
+  plane.vy = 0;
+  plane.angle = 0;
+  plane.bank = 0;
+  plane.x = PLANE.x;
+  bg.towerPhase = Math.PI;                        // 开局时铁塔最近，随后随飞行慢慢远离再靠近
+  Env.u = 0.03;
+  updateEnv(0);
+}
+
+function startGame() {
+  resetGame();
+  state.mode = 'playing';
+  Sfx.click();
+}
+
+function togglePause() {
+  if (state.mode === 'playing') state.mode = 'paused';
+  else if (state.mode === 'paused') { state.mode = 'playing'; Sfx.click(); }
+}
+
+function toggleMute() {
+  Sfx.setMuted(!Sfx.isMuted());
+  Sfx.click();
+}
+
+function gameOver() {
+  refreshScore();
+  state.mode = 'gameover';
+  state.overT = 0;
+  if (state.score > state.best) {
+    state.best = state.score;
+    state.newBest = true;
+    saveBest(state.best);
+  }
+  burst(plane.x, plane.y, [C.gold, C.cream, C.amber], 26, 320, false);
+  burst(plane.x, plane.y, [C.coral, C.rose], 16, 200, false);
+}
+
+/** 速度曲线：从 3 平滑升到 7，每 30 秒 +0.5；空格 / 触摸双击加速 */
+function speedUnits(t) {
+  return Math.min(CFG.speedMax, CFG.speedStart + CFG.speedStep * t / CFG.speedStepSec);
+}
+
+function updateDifficulty(dt) {
+  if (Input.boostT > 0) Input.boostT -= dt;
+  const want = Input.boost || Input.boostT > 0 ? 1 : 0;
+  state.boost += (want - state.boost) * Math.min(1, dt * 7);
+  state.speed = speedUnits(state.time);
+  state.speedPx = state.speed * 60 * (1 + (CFG.boostMul - 1) * state.boost);
+}
+
+/** 当前难度下的障碍间距（px）：随时间缩小，密度逐渐增加 */
+function currentGap() {
+  return Math.max(CFG.minGap, CFG.baseGap - state.time * CFG.gapPerSec);
+}
+
+/** 连击：连续收集不间断地累积，倍率 = 1 + floor(连击 / 5)，最高 x8 */
+function addCombo() {
+  state.combo++;
+  if (state.combo > state.maxCombo) state.maxCombo = state.combo;
+  const m = Math.min(CFG.maxMul, 1 + Math.floor(state.combo / CFG.comboStep));
+  if (m > state.mul) { state.mul = m; state.comboPulse = 1.7; Sfx.combo(m); }
+  else state.comboPulse = Math.max(state.comboPulse, 1);
+  state.comboT = 1.6;
+}
+
+function breakCombo() {
+  state.combo = 0;
+  state.mul = 1;
+  state.comboT = 0;
+}
+
+function refreshScore() {
+  state.score = Math.floor(state.distScore) + state.bonus;
+}
+
+/**
+ * 生成一波障碍。所有障碍都放在安全带 [sy-60, sy+60] 之外，
+ * 且相邻两波的安全带中心只相差"飞机来得及飞到"的距离，保证任何时候都有路可走。
+ */
+function spawnWave() {
+  const x0 = W + 70;
+  const gap = currentGap();
+  // 飞机在两波之间来得及移动的最大距离：0.55 为反应余量，180 为最宽障碍 + 机身宽
+  const reach = clamp(0.55 * PLANE.vyMax * (gap * 0.9 - 180) / state.speedPx, 0, 130);
+  const sy = clamp(state.lastSafeY + rand(-reach, reach), 78, BANK - 110);
+  state.lastSafeY = sy;
+  const M = CFG.safeHalf + PLANE.hitH / 2 + 10;   // 障碍物到安全带中心的最小距离
+  const top = 14, bottom = BANK - 30;            // 障碍物可以出现的纵向范围
+  const up = sy - M - top, down = bottom - (sy + M);
+  const late = state.time > 45;                  // 后期出现上下夹击的组合
+
+  // 鸽群：先定只数和振幅，再算出整群占用的半高（错位 + 振幅 + 半个碰撞盒）
+  const flockN = randInt(2, 5), flockAmp = rand(10, 18);
+  const half = Math.ceil((flockN - 1) / 2) * 12 + flockAmp + 7;
+  const opts = [];
+  if (up >= 64 + 8) opts.push('balloonUp', 'balloonUp', 'balloonUp');
+  if (down >= 64 + 8) opts.push('balloonDown', 'balloonDown', 'balloonDown');
+  if (up >= 78 + 6) opts.push('signUp');
+  if (down >= 78 + 6) opts.push('signDown');
+  if (up >= half * 2) opts.push('pigeonsUp', 'pigeonsUp');
+  if (down >= half * 2) opts.push('pigeonsDown', 'pigeonsDown');
+  if (up >= 54 + 4 && Math.random() < 0.25 + Env.day * 0.6) opts.push('cloudUp');
+  if (down >= 54 + 4 && Math.random() < 0.25 + Env.day * 0.6) opts.push('cloudDown');
+  if (late && up >= 64 + 8 && down >= 64 + 8) opts.push('gate', 'gate', 'gate');
+  if (state.time > 110 && up >= 64 + 8 && down >= 64 + 8) opts.push('triple', 'triple');
+  if (!opts.length) return;
+  const type = pick(opts);
+
+  if (type === 'balloonUp') addBalloon(x0, top + rand(0, up - 72));
+  else if (type === 'balloonDown') addBalloon(x0, sy + M + rand(0, down - 72));
+  else if (type === 'signUp') addSign(x0, top + rand(0, up - 84));
+  else if (type === 'signDown') addSign(x0, sy + M + rand(0, down - 84));
+  else if (type === 'pigeonsUp') addPigeons(x0 + 60, sy - M - half - rand(0, up - half * 2), flockN, flockAmp);
+  else if (type === 'pigeonsDown') addPigeons(x0 + 60, sy + M + half + rand(0, down - half * 2), flockN, flockAmp);
+  else if (type === 'cloudUp') addCloud(x0, top + rand(0, up - 58));
+  else if (type === 'cloudDown') addCloud(x0, sy + M + rand(0, down - 58));
+  else if (type === 'gate') {
+    addBalloon(x0, top + rand(0, up - 72));
+    addBalloon(x0 + rand(50, 110), sy + M + rand(0, down - 72));
+  } else if (type === 'triple') {
+    // 三连：上、下、再上（或再下），仍然只在安全带之外
+    addBalloon(x0, top + rand(0, up - 72));
+    addBalloon(x0 + rand(60, 110), sy + M + rand(0, down - 72));
+    if (Math.random() < 0.5) addBalloon(x0 + rand(190, 250), top + rand(0, up - 72));
+    else addBalloon(x0 + rand(190, 250), sy + M + rand(0, down - 72));
+  }
+
+  // 约一半的波次在安全带里放一串马卡龙，引导玩家走安全路线；偶尔是星星或红酒杯
+  if (Math.random() < 0.5) {
+    const n = randInt(2, 4);
+    const cy = sy + rand(-20, 20);
+    const roll = Math.random();
+    const special = roll < 0.13 ? 'star' : roll < 0.19 ? 'wine' : '';
+    for (let i = 0; i < n; i++) {
+      const type2 = special && i === n - 1 ? special : 'macaron';
+      const t = n > 1 ? i / (n - 1) : 0;
+      items.push({
+        type: type2,
+        x: x0 - 30 + i * 40,
+        y: cy - Math.sin(t * Math.PI) * 16,
+        r: type2 === 'macaron' ? 13 : 15,
+        phase: rand(0, TAU)
+      });
+    }
+  }
+}
+
+function planeRect() {
+  return { x: plane.x - PLANE.hitW / 2, y: plane.y - PLANE.hitH / 2, w: PLANE.hitW, h: PLANE.hitH };
+}
+
+/** 收集：加分（× 连击倍率）+ 爆裂粒子 / 光环 / 飘字；星星给护盾 */
+function collect(it, index) {
+  const star = it.type === 'star', wine = it.type === 'wine';
+  const pts = (star ? CFG.starScore : wine ? CFG.wineScore : CFG.macaronScore) * state.mul;
+  state.bonus += pts;
+  items.splice(index, 1);
+  addCombo();
+
+  const big = star || wine;
+  const cols = star ? STAR_COLORS : wine ? WINE_COLORS : MACARON_COLORS;
+  if (star) { state.shield = CFG.shieldTime; Sfx.shield(); }
+  else if (wine) Sfx.wine();
+  else Sfx.coin(state.combo);
+
+  burst(it.x, it.y, cols, big ? 18 : 12, big ? 250 : 190, true);
+  for (let i = 0; i < 6; i++) {
+    const a = rand(0, TAU), s = rand(60, 200);
+    emit('shard', it.x, it.y, Math.cos(a) * s, Math.sin(a) * s - 60, rand(0.4, 0.7), rand(2.5, 4.5), cols[0], { g: 420, vr: rand(-12, 12) });
+  }
+  addRing(it.x, it.y, it.r, cols[0], big ? 44 : 26);
+  addText(it.x, it.y - 14, '+' + pts, cols[0], big ? 24 : 20);
+}
+
+/** 擦边而过：没撞上，但轮廓离障碍物很近 */
+function closeCall() {
+  state.bonus += CFG.closeScore;
+  state.closeCalls++;
+  Sfx.close();
+  addText(plane.x + 26, plane.y - 26, 'CLOSE! +' + CFG.closeScore, C.gold, 20);
+  burst(plane.x + 30, plane.y, [C.gold, C.cream], 6, 130, false);
+}
+
+/** 撞到障碍物：扣一条命、震屏、红边闪烁、慢动作、无敌闪烁、连击清零 */
+function hitPlane(o, index) {
+  state.lives--;
+  state.invuln = CFG.invulnTime;
+  state.shake = CFG.shakeTime;
+  state.flash = CFG.flashTime;
+  state.slow = CFG.slowTime;
+  breakCombo();
+  Sfx.hit();
+  burst(plane.x, plane.y, HIT_COLORS, 16, 240, false);
+  for (let i = 0; i < 6; i++) {
+    emit('dot', plane.x + rand(-14, 14), plane.y + rand(-8, 8), rand(-40, 10), rand(-30, 30),
+      rand(0.5, 0.9), rand(6, 10), lit(C.plum), { grow: 22, alpha: 0.5, world: false });
+  }
+  plane.vy = (o.y + o.h / 2 > plane.y) ? -200 : 200;   // 被弹开
+  if (o.type !== 'cloud') {
+    // 热气球、鸽子、招牌气球被撞飞；云朵则保留，飞机无敌穿过
+    burst(o.x + o.w / 2, o.y + o.h / 2, POP_COLORS, 10, 160, true);
+    obstacles.splice(index, 1);
+  }
+  if (state.lives <= 0) gameOver();
+}
+
+/* ============================================================
+ * 15. 更新逻辑
+ * ============================================================ */
+function scrollEntities(speed, dt) {
+  for (let i = obstacles.length - 1; i >= 0; i--) {
+    const o = obstacles[i];
+    o.x += ((o.vx || 0) - speed) * dt;
+    if (o.type === 'balloon') o.y = o.baseY + Math.sin(state.time * 1.2 + o.phase) * 8;      // 热气球缓慢上下浮动
+    else if (o.type === 'sign') o.y = o.baseY + Math.sin(state.time * 0.9 + o.phase) * 6;
+    else if (o.type === 'cloud') o.y = o.baseY + Math.sin(state.time * 0.6 + o.phase) * 4;
+    else if (o.type === 'pigeon') o.y = o.baseY + Math.sin(state.time * o.freq + o.phase) * o.amp;
+    if (o.x + o.w < -40) obstacles.splice(i, 1);
+  }
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    it.x -= speed * dt;
+    it.phase += dt;
+    if (it.x < -40) items.splice(i, 1);
+  }
+}
+
+/** 飞机操控：按键 = 加速度 + 阻尼；鼠标 / 触摸 = 弹簧跟随 */
+function updatePlaneControl(dt) {
+  const dir = (Input.down ? 1 : 0) - (Input.up ? 1 : 0);
+  if (dir !== 0) {
+    if (dir !== lastDir) plane.vy = dir * Math.max(plane.vy * dir, PLANE.kick);   // 按下瞬间就有速度，不拖泥带水
+    let a = PLANE.accel;
+    if (plane.vy * dir < 0) a *= 1.8;                                             // 反向时更快掉头
+    plane.vy = clamp(plane.vy + dir * a * dt, -PLANE.vyMax, PLANE.vyMax);
+  } else if (Input.pointerActive) {
+    const a = (Input.pointerY - plane.y) * 110 - plane.vy * 19;                    // 弹簧 + 阻尼，接近临界阻尼
+    plane.vy = clamp(plane.vy + a * dt, -PLANE.vyMax * 1.25, PLANE.vyMax * 1.25);
+  } else {
+    plane.vy *= Math.exp(-PLANE.damp * dt);                                        // 松开：指数衰减，平滑停下
+    if (Math.abs(plane.vy) < 3) plane.vy = 0;
+  }
+  lastDir = dir;
+  plane.y += plane.vy * dt;
+  if (plane.y < PLANE.minY) { plane.y = PLANE.minY; if (plane.vy < 0) plane.vy = 0; }
+  if (plane.y > PLANE.maxY) { plane.y = PLANE.maxY; if (plane.vy > 0) plane.vy = 0; }
+  // 倾斜转向：最大 ±25°
+  const target = clamp(plane.vy / PLANE.vyMax, -1, 1) * PLANE.tilt;
+  plane.angle += (target - plane.angle) * Math.min(1, dt * 12);
+  plane.bank += (clamp(-plane.vy / PLANE.vyMax, -1, 1) - plane.bank) * Math.min(1, dt * 8);
+  plane.prop += dt * (42 + state.boost * 30);
+  plane.x = PLANE.x + state.boost * 22;
+}
+
+function updatePlaying(dt, rdt) {
+  const speed = state.speedPx;
+  state.time += dt;
+  state.sparkle = clamp(1 - (state.time % 60) / 6, 0, 1);   // 每满一分钟（"整点"）铁塔闪灯 6 秒
+  updateEnv(dt);
+  updatePlaneControl(dt);
+
+  // 护盾与无敌计时（按真实时间）
+  if (state.shield > 0) {
+    state.shield -= rdt;
+    if (state.shield <= 0) { state.shield = 0; state.invuln = Math.max(state.invuln, 0.8); }
+  }
+  if (state.invuln > 0) state.invuln -= rdt;
+
+  emitTrail(dt);
+  state.distScore += speed * dt / CFG.distPerPoint;
+
+  state.spawnDist -= speed * dt;
+  if (state.spawnDist <= 0) {
+    spawnWave();
+    state.spawnDist = currentGap() * rand(0.9, 1.25);
+  }
+
+  scrollEntities(speed, dt);
+
+  // ---- 收集（矩形相交）----
+  const pr = planeRect();
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (rectsIntersect(pr, { x: it.x - it.r, y: it.y - it.r, w: it.r * 2, h: it.r * 2 })) collect(it, i);
+  }
+
+  // ---- 障碍物：碰撞（矩形相交）+ 擦边判定 ----
+  const ox0 = plane.x - PLANE.outlineW / 2, ox1 = plane.x + PLANE.outlineW / 2;
+  const oy0 = plane.y - PLANE.outlineH / 2, oy1 = plane.y + PLANE.outlineH / 2;
+  for (let i = obstacles.length - 1; i >= 0; i--) {
+    const o = obstacles[i];
+    if (o.x > ox1 + 10) continue;                       // 还没飞到
+    if (o.x + o.w < ox0) {                             // 整个越过了飞机：结算擦边
+      if (!o.passed) {
+        o.passed = true;
+        // 擦边：碰撞盒始终没碰到，但轮廓离障碍物很近（视觉上已经贴上了）
+        if (o.minHit > 0 && o.minGap < CFG.closeGap && !(o.flock && o.flock.awarded)) {
+          if (o.flock) o.flock.awarded = true;
+          closeCall();
+        }
+      }
+      continue;
+    }
+    if (state.mode !== 'playing') continue;
+    const rects = obstacleRects(o);
+    const hy0 = plane.y - PLANE.hitH / 2, hy1 = plane.y + PLANE.hitH / 2;
+    let touch = false;
+    for (let k = 0; k < rects.length; k++) {
+      const r = rects[k];
+      if (r.x >= ox1 || r.x + r.w <= ox0) continue;    // 横向没有重叠
+      const gap = Math.max(r.y - oy1, oy0 - (r.y + r.h));       // 飞机轮廓与障碍物之间的竖直间隙
+      const hitGap = Math.max(r.y - hy1, hy0 - (r.y + r.h));    // 碰撞盒与障碍物之间的竖直间隙
+      if (gap < o.minGap) o.minGap = gap;
+      if (hitGap < o.minHit) o.minHit = hitGap;
+      if (!touch && rectsIntersect(pr, r)) touch = true;        // 矩形相交：碰撞盒碰上了
+    }
+    if (!touch) continue;
+    if (state.shield > 0) {
+      // 护盾期间撞碎热气球、鸽子和招牌气球；云朵直接穿过
+      if (o.type !== 'cloud') { burst(o.x + o.w / 2, o.y + o.h / 2, POP_COLORS, 10, 160, true); obstacles.splice(i, 1); }
+      continue;
+    }
+    if (state.invuln > 0) continue;                    // 受伤后的无敌时间内穿过去
+    hitPlane(o, i);
+    break;
+  }
+
+  refreshScore();
+}
+
+function updateMenuPlane(dt, worldSpeed) {
+  plane.y = 230 + Math.sin(clock * 2) * 12;
+  plane.angle = Math.cos(clock * 2) * 0.07;
+  plane.bank = Math.cos(clock * 2) * 0.3;
+  plane.prop += dt * 42;
+  plane.x = PLANE.x;
+  state.speedPx = worldSpeed;
+  emitTrail(dt);
+}
+
+function update(dt, rdt) {
+  if (state.mode === 'paused') return;
+
+  // 世界滚动速度：菜单缓慢巡航，游戏中按难度，结束后减速停下
+  let worldSpeed = 0;
+  if (state.mode === 'playing') {
+    updateDifficulty(dt);
+    worldSpeed = state.speedPx;
+    bg.towerPhase += worldSpeed * dt * 0.00035;      // 铁塔的靠近 / 远离循环跟着飞行距离走
+  } else if (state.mode === 'menu') {
+    worldSpeed = 110;
+    bg.towerPhase = Math.PI + Math.sin(clock * 0.12) * 0.2;   // 菜单里铁塔停在最近处轻轻"呼吸"，不会飘到说明面板后面
+  } else {
+    state.speedPx += (0 - state.speedPx) * Math.min(1, dt * 2.5);
+    worldSpeed = state.speedPx;
+    state.overT += rdt;
+  }
+  bg.scroll += worldSpeed * dt;
+
+  if (state.mode === 'playing') updatePlaying(dt, rdt);
+  else if (state.mode === 'menu') updateMenuPlane(dt, worldSpeed);
+  else scrollEntities(worldSpeed, dt);
+
+  updateEffects(dt, worldSpeed, rdt);
+}
+
+/* ============================================================
+ * 16. 绘制：场景、HUD、各个界面
+ * ============================================================ */
+function drawWorld() {
+  drawClouds(ctx, bg.cloudsNear, 0.22, Env.cloudNear, 0.85 + 0.35 * Env.day);   // 近处的云：白天更蓬松
+
+  for (const o of obstacles) {
+    if (o.x > W + 10 || o.x + o.w < -10) continue;
+    if (o.type === 'balloon') drawBalloon(o);
+    else if (o.type === 'pigeon') drawPigeon(o);
+    else if (o.type === 'sign') drawSign(o);
+    else drawCloudObstacle(o);
+  }
+  for (const it of items) {
+    if (it.x > W + 20 || it.x < -20) continue;
+    if (it.type === 'macaron') drawMacaron(it);
+    else if (it.type === 'star') drawStarItem(it);
+    else drawWine(it);
+  }
+
+  drawTrail();
+  drawPlane();
+  drawShield();
+  drawRiver();                                         // 第 4 层：塞纳河
+  drawEffects();
+}
+
+function drawHeart(x, y, s, filled) {
+  ctx.beginPath();
+  ctx.moveTo(x, y + s * 0.9);
+  ctx.bezierCurveTo(x - s * 1.4, y - s * 0.1, x - s * 0.7, y - s * 1.1, x, y - s * 0.35);
+  ctx.bezierCurveTo(x + s * 0.7, y - s * 1.1, x + s * 1.4, y - s * 0.1, x, y + s * 0.9);
+  ctx.closePath();
+  ctx.fillStyle = filled ? C.coral : 'rgba(255,255,255,0.18)';
+  ctx.fill();
+}
+
+const MUL_COLORS = [C.cream, C.gold, C.amber, C.coral, C.rose, '#ffb86b', '#ff9f8a', C.lilac];
+function mulColor(m) { return MUL_COLORS[Math.min(MUL_COLORS.length - 1, m - 1)]; }
+
+/** 昼夜图标：黄昏 = 落日，夜晚 = 月亮，黎明 = 旭日，白天 = 太阳 */
+function drawPhaseIcon(x, y) {
+  const p = Env.phase;
+  ctx.save();
+  ctx.translate(x, y);
+  if (p === 'night') {
+    ctx.fillStyle = C.cream;
+    ctx.beginPath(); ctx.arc(0, 0, 10, 0, TAU); ctx.fill();
+    ctx.fillStyle = 'rgba(24,14,48,0.95)';
+    ctx.beginPath(); ctx.arc(5, -3, 8.5, 0, TAU); ctx.fill();
+    ctx.fillStyle = C.gold;
+    ctx.fillRect(6, -9, 2, 2); ctx.fillRect(9, 2, 2, 2);
+  } else {
+    const col = p === 'day' ? C.gold : p === 'dawn' ? C.cream : C.amber;
+    const cy = p === 'day' ? 0 : 4;
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.arc(0, cy, 7, 0, TAU); ctx.fill();
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const a = i * TAU / 8;
+      if (p !== 'dusk' && Math.sin(a) > 0.5) continue;   // 落日 / 旭日不画下半部分的芒
+      ctx.moveTo(Math.cos(a) * 10, cy + Math.sin(a) * 10);
+      ctx.lineTo(Math.cos(a) * 13, cy + Math.sin(a) * 13);
+    }
+    ctx.stroke();
+    if (p !== 'day') {
+      ctx.fillStyle = 'rgba(24,14,48,0.9)';
+      ctx.fillRect(-13, 6, 26, 8);                       // 地平线
+    }
+  }
+  ctx.restore();
+}
+
+/** 以 (ax, ay) 为锚点放大 k 倍再画一块界面（竖屏小窗口上把 HUD 放大，保证字看得清） */
+function uiScale(ax, ay, k) {
+  ctx.translate(ax, ay); ctx.scale(k, k); ctx.translate(-ax, -ay);
+}
+
+function drawHUD() {
+  const k = view.uiK;
+  // 左上：得分 + 倍率
+  ctx.save();
+  uiScale(16, 14, k);
+  panel(16, 14, 214, 42);
+  drawMacaron({ x: 40, y: 35, phase: 0 }, true);
+  drawText(ctx, String(state.score), 62, 36, 24, '#ffffff', 'left', 800);
+  drawText(ctx, 'x' + state.mul, 218, 36, 22, mulColor(state.mul), 'right', 900);
+  ctx.restore();
+
+  // 左上第二行：连击 + 距离下一档倍率的进度
+  if (state.combo > 0) {
+    ctx.save();
+    uiScale(16, 14, k);
+    panel(16, 62, 214, 32);
+    drawText(ctx, '连击 ' + state.combo, 28, 79, 16, C.cream, 'left', 700);
+    const prog = state.mul >= CFG.maxMul ? 1 : (state.combo % CFG.comboStep) / CFG.comboStep;
+    ctx.fillStyle = 'rgba(255,255,255,0.18)';
+    ctx.fillRect(112, 76, 106, 6);
+    ctx.fillStyle = mulColor(state.mul);
+    ctx.fillRect(112, 76, 106 * prog, 6);
+    ctx.restore();
+  }
+
+  // 中上：昼夜图标 + 速度
+  ctx.save();
+  uiScale(W / 2, 14, k);
+  panel(W / 2 - 92, 14, 184, 42);
+  drawPhaseIcon(W / 2 - 66, 35);
+  drawText(ctx, PHASE_NAMES[Env.phase] + ' · 速度 ' + state.speed.toFixed(1), W / 2 - 46, 36, 16, C.cream, 'left', 700);
+  ctx.restore();
+
+  // 右上：生命
+  ctx.save();
+  uiScale(W - 16, 14, k);
+  panel(W - 150, 14, 134, 42);
+  drawText(ctx, '生命', W - 136, 36, 15, C.gold, 'left', 600);
+  for (let i = 0; i < CFG.lives; i++) drawHeart(W - 28 - i * 28, 35, 10, i < state.lives);
+  ctx.restore();
+}
+
+/** 屏幕中央的连击大字：连击 ≥ 10 时加金色描边 */
+function drawComboText() {
+  if (state.combo < 2 || state.comboT <= 0) return;
+  const a = Math.min(1, state.comboT / 0.4);
+  const s = (1 + 0.28 * state.comboPulse) * (1 + 0.3 * (view.uiK - 1));
+  ctx.save();
+  ctx.translate(W / 2, 232);
+  ctx.scale(s, s);
+  ctx.globalAlpha = a;
+  ctx.font = '900 50px ' + FONT;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const line = '连击 ' + state.combo;
+  if (state.combo >= CFG.comboGold) {
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = C.gold;
+    ctx.strokeText(line, 0, 0);
+  }
+  ctx.fillStyle = 'rgba(24,14,48,0.35)';
+  ctx.fillText(line, 2, 3);
+  ctx.fillStyle = C.cream;
+  ctx.fillText(line, 0, 0);
+  drawText(ctx, '倍率 x' + state.mul, 0, 42, 24, mulColor(state.mul), 'center', 900);
+  ctx.restore();
+}
+
+/** 屏幕按钮：暂停、静音（鼠标和触摸都能点） */
+function drawButtons() {
+  const m = BTN.mute, p = BTN.pause;
+  ctx.fillStyle = 'rgba(24,14,48,0.5)';
+  ctx.beginPath(); ctx.arc(m.x, m.y, m.r, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, TAU); ctx.fill();
+
+  // 喇叭
+  ctx.save();
+  ctx.translate(m.x, m.y);
+  ctx.scale(m.r / 17, m.r / 17);
+  ctx.fillStyle = C.cream;
+  ctx.beginPath(); ctx.moveTo(-8, -4); ctx.lineTo(-3, -4); ctx.lineTo(3, -9); ctx.lineTo(3, 9); ctx.lineTo(-3, 4); ctx.lineTo(-8, 4); ctx.closePath(); ctx.fill();
+  if (Sfx.isMuted()) {
+    ctx.strokeStyle = C.coral; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(6, -5); ctx.lineTo(12, 5); ctx.moveTo(12, -5); ctx.lineTo(6, 5); ctx.stroke();
+  } else {
+    ctx.strokeStyle = C.cream; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(4, 0, 5, -0.8, 0.8); ctx.stroke();
+    ctx.beginPath(); ctx.arc(4, 0, 9, -0.8, 0.8); ctx.stroke();
+  }
+  ctx.restore();
+
+  // 暂停 / 继续
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  ctx.scale(p.r / 17, p.r / 17);
+  ctx.fillStyle = C.cream;
+  if (state.mode === 'paused') {
+    ctx.beginPath(); ctx.moveTo(-5, -8); ctx.lineTo(8, 0); ctx.lineTo(-5, 8); ctx.closePath(); ctx.fill();
+  } else {
+    ctx.fillRect(-6, -8, 4.5, 16);
+    ctx.fillRect(1.5, -8, 4.5, 16);
+  }
+  ctx.restore();
+}
+
+/** 盖住整幅画面（竖屏时包括上下延伸出来的天空和河面） */
+function fillView(color) {
+  ctx.fillStyle = color;
+  if (view.tall) ctx.fillRect(0, -view.oy, W, view.vh);
+  else ctx.fillRect(0, 0, W, H);
+}
+
+function drawTitle(x, y, size) {
+  ctx.font = '900 ' + size + 'px ' + SERIF;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(24,14,48,0.45)';
+  ctx.fillText('Paris Dusk Flight', x + 3, y + 3);
+  const g = ctx.createLinearGradient(0, y - size * 0.55, 0, y + size * 0.55);
+  g.addColorStop(0, C.cream);
+  g.addColorStop(0.55, C.gold);
+  g.addColorStop(1, C.coral);
+  ctx.fillStyle = g;
+  ctx.fillText('Paris Dusk Flight', x, y);
+}
+
+const MENU_LINES = [
+  '↑ ↓ / W S：上下移动　　鼠标 / 触摸拖动：飞机跟随',
+  '空格：加速（触摸双击）　P：暂停　R：重开　M：静音',
+  '金色马卡龙 +10　星星 +50 并获得 3 秒护盾',
+  '红酒杯 +100（稀有）　擦边而过 +5',
+  '连续收集累积连击，倍率最高 x8，撞到就清零',
+  '撞到热气球、鸽子、招牌气球或云朵扣 1 条命'
+];
+const startHint = () => (Input.touch ? '点击屏幕开始' : '按 空格 / 回车 或 点击屏幕 开始');
+
+function drawMenu() {
+  const blink = 0.6 + 0.4 * Math.sin(clock * 4);
+  if (view.tall) {
+    // 竖屏：标题放在上方的天空里，操作说明放在下方的河面上，中间留给铁塔和飞机
+    fillView('rgba(24,14,48,0.3)');
+    const ty = -view.oy * 0.5;
+    drawTitle(W / 2, ty - 62, 84);
+    drawText(ctx, '巴 黎 黄 昏 飞 行', W / 2, ty + 8, 30, C.gold, 'center', 600);
+    if (state.best > 0) drawText(ctx, '最高分  ' + state.best, W / 2, ty + 56, 26, C.gold, 'center', 600);
+    ctx.globalAlpha = blink;
+    drawText(ctx, startHint(), W / 2, ty + 116, 36, C.cream, 'center', 800);
+    ctx.globalAlpha = 1;
+    const lh = 52, ph = MENU_LINES.length * lh + 46, pw = 880;
+    const px = (W - pw) / 2, py = H + (view.vh - view.oy - H - ph) / 2;
+    panel(px, py, pw, ph);
+    for (let i = 0; i < MENU_LINES.length; i++) {
+      drawText(ctx, MENU_LINES[i], px + 36, py + 44 + i * lh, 28, C.cream, 'left', 600);
+    }
+    return;
+  }
+  fillView('rgba(24,14,48,0.34)');
+  drawTitle(W / 2, 94, 62);
+  drawText(ctx, '巴 黎 黄 昏 飞 行', W / 2, 142, 19, C.gold, 'center', 600);
+
+  // 操作说明（右侧；左侧留给铁塔剪影）
+  panel(430, 178, 490, 232);
+  for (let i = 0; i < MENU_LINES.length; i++) {
+    drawText(ctx, MENU_LINES[i], 454, 208 + i * 34, 17, C.cream, 'left', 600);
+  }
+
+  ctx.globalAlpha = blink;
+  drawText(ctx, startHint(), W / 2, 448, 25, C.cream, 'center', 800);
+  ctx.globalAlpha = 1;
+  if (state.best > 0) drawText(ctx, '最高分  ' + state.best, W / 2, 490, 18, C.gold, 'center', 600);
+}
+
+function drawPaused() {
+  fillView('rgba(24,14,48,0.55)');
+  const k = view.tall ? 1.4 : 1;
+  ctx.save();
+  ctx.translate(W / 2, 265); ctx.scale(k, k); ctx.translate(-W / 2, -265);
+  drawText(ctx, '已暂停', W / 2, 236, 60, C.cream, 'center', 900);
+  drawText(ctx, Input.touch ? '点一下屏幕继续' : '按 P 继续', W / 2, 294, 22, C.gold, 'center', 600);
+  ctx.restore();
+}
+
+const RATING_COLORS = { S: C.gold, A: C.coral, B: C.lilac, C: '#b8b0c8' };
+
+function drawGameOver() {
+  fillView('rgba(24,14,48,0.62)');
+  const tall = view.tall;
+  const k = tall ? 1.35 : 1;                             // 竖屏时统计面板放大，放进下方的河面
+  const cy = tall ? H + (view.vh - view.oy - H) / 2 : 282;   // 统计面板中心
+  drawText(ctx, '游戏结束', W / 2, tall ? -view.oy * 0.5 : 112, tall ? 84 : 58, C.coral, 'center', 900);
+
+  const px = W / 2 - 290, py = 164, pw = 580, ph = 236;
+  ctx.save();
+  ctx.translate(W / 2, cy); ctx.scale(k, k); ctx.translate(-W / 2, -282);
+
+  panel(px, py, pw, ph);
+
+  // 左侧：评级
+  const r = ratingOf(state.score);
+  const cx = px + 104, cyy = py + 122;
+  drawText(ctx, '评级', cx, py + 28, 16, C.gold, 'center', 600);
+  ctx.strokeStyle = RATING_COLORS[r];
+  ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.arc(cx, cyy, 56, 0, TAU); ctx.stroke();
+  ctx.fillStyle = 'rgba(24,14,48,0.45)';
+  ctx.fill();
+  drawText(ctx, r, cx, cyy + 2, 78, RATING_COLORS[r], 'center', 900);
+
+  // 右侧：统计
+  const lx = px + 216, vx = px + pw - 40;
+  const rows = [
+    ['得分', String(state.score) + (state.newBest ? '　新纪录！' : ''), state.newBest ? C.gold : '#ffffff'],
+    ['最高连击', String(state.maxCombo), C.cream],
+    ['存活时间', fmtTime(state.time), C.cream],
+    ['历史最高分', String(state.best), C.gold]
+  ];
+  for (let i = 0; i < rows.length; i++) {
+    const y = py + 50 + i * 46;
+    drawText(ctx, rows[i][0], lx, y, 19, C.gold, 'left', 600);
+    drawText(ctx, rows[i][1], vx, y, i === 0 ? 26 : 21, rows[i][2], 'right', 800);
+  }
+  ctx.restore();
+
+  ctx.globalAlpha = 0.6 + 0.4 * Math.sin(clock * 4);
+  const hint = Input.touch ? '点击屏幕重新开始' : '按 R 重新开始';
+  if (tall) drawText(ctx, hint, W / 2, H - 46, 38, C.cream, 'center', 800);
+  else drawText(ctx, hint, W / 2, 446, 24, C.cream, 'center', 800);
+  ctx.globalAlpha = 1;
+}
+
+const redEdge = ctx.createRadialGradient(W / 2, H / 2, H * 0.32, W / 2, H / 2, W * 0.62);
+redEdge.addColorStop(0, 'rgba(255,90,80,0)');
+redEdge.addColorStop(1, 'rgba(255,70,70,0.85)');
+
+function render() {
+  drawScene();                                        // 天空 + 远山 + 地标 + 楼群 → scene
+  ctx.globalAlpha = 1;
+  if (view.tall) drawMargins();                       // 竖屏：上方延伸天空
+  ctx.setTransform(view.scale, 0, 0, view.scale, 0, view.oy * view.scale);
+  ctx.drawImage(scene, 0, 0, W, H);
+
+  // 世界层：撞击时整体震动
+  ctx.save();
+  if (state.shake > 0) {
+    const k = state.shake / CFG.shakeTime;
+    ctx.translate(rand(-1, 1) * 13 * k, rand(-1, 1) * 13 * k);
+  }
+  drawWorld();
+  ctx.restore();
+
+  // 撞击：红边闪烁
+  if (state.flash > 0) {
+    ctx.globalAlpha = Math.min(1, state.flash / CFG.flashTime * 1.4);
+    if (view.tall) {                                  // 竖屏：红边跟着整幅画面一起拉高
+      ctx.save();
+      ctx.translate(W / 2, H / 2); ctx.scale(1, view.vh / H); ctx.translate(-W / 2, -H / 2);
+      ctx.fillStyle = redEdge;
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+    } else {
+      ctx.fillStyle = redEdge;
+      ctx.fillRect(0, 0, W, H);
+    }
+    ctx.globalAlpha = 1;
+  }
+  // 慢动作时画面压暗
+  if (state.slow > 0) fillView('rgba(24,14,48,' + (0.28 * state.slow / CFG.slowTime).toFixed(3) + ')');
+
+  drawButtons();
+  if (state.mode === 'menu') {
+    drawMenu();
+  } else {
+    drawHUD();
+    drawComboText();
+    if (state.mode === 'paused') drawPaused();
+    else if (state.mode === 'gameover') drawGameOver();
+  }
+}
+
+/* ============================================================
+ * 17. 主循环
+ * ============================================================ */
+initBackground();
+resize();
+
+let lastTs = 0;
+let engineTick = 0;
+function frame(ts) {
+  if (!lastTs) lastTs = ts;
+  adaptQuality((ts - lastTs) / 1000);                  // 掉帧时自动降低内部分辨率
+  const rdt = Math.min((ts - lastTs) / 1000, 0.05);   // 限制单帧步长，切回标签页时不会瞬移
+  lastTs = ts;
+  clock += rdt;
+  let dt = rdt;
+  if (state.slow > 0) {                               // 撞击慢动作：真实时间 0.3 秒
+    state.slow -= rdt;
+    dt = rdt * CFG.slowScale;
+  }
+  update(dt, rdt);
+  // 引擎声每 5 帧更新一次即可，不必每帧都排程
+  if (++engineTick % 5 === 0) {
+    Sfx.engine(clamp((state.speedPx - 180) / (420 * CFG.boostMul - 180), 0, 1), state.mode === 'playing');
+  }
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>
